@@ -2,20 +2,25 @@
 # ============================================================
 #  ru_relay.sh — сервер-посредник: принимает по IPv4, передаёт на ноду по IPv6
 #
-#   клиент ──IPv4──► ЭТОТ сервер ──IPv6──► нода Remnawave ──► интернет
-#   панель ──IPv4──► ЭТОТ сервер ──IPv6──► Node Port ноды
+#   клиент ──IPv4──► ЭТОТ сервер ──IPv6──► нода 1, нода 2, нода 3 ... ──► интернет
+#   панель ──IPv4──► ЭТОТ сервер ──IPv6──► Node Port каждой ноды
 #
 #  Трафик не расшифровывается: порты просто пробрасываются (nginx stream, TCP и UDP).
-#  Запуск (от root):  bash ru_relay.sh
-#  Повторный запуск безопасен — настройки перезаписываются.
-#  Вопросы можно пропустить переменными: NODE_IP6, TCP_PORTS="443 444 6437", UDP_PORTS="8443",
-#   NODE_PORT=2222, API_LISTEN=2222, PANEL (домен или IPv4), ASSUME_YES=1
-#   Другой внешний порт: "ВНЕШНИЙ:НА_НОДЕ", например TCP_PORTS="8443:443"
+#  Нод может быть сколько угодно: один запуск = одна нода. Уже добавленные не прерываются.
+#
+#   bash ru_relay.sh             добавить ноду (или изменить: введи имя существующей)
+#   bash ru_relay.sh list        показать все ноды, порты и связь с ними
+#   bash ru_relay.sh del ИМЯ     удалить ноду
+#
+#  Внешние порты выбираются сами из свободных и потом не меняются. Задать вручную:
+#   "ВНЕШНИЙ:НА_НОДЕ", например TCP_PORTS="8443:443".
+#  Вопросы можно пропустить переменными: NODE_NAME, NODE_IP6, TCP_PORTS, UDP_PORTS,
+#   NODE_PORT, API_LISTEN, PANEL, ASSUME_YES=1
 # ============================================================
 set -Eeuo pipefail
 
 DIR=/etc/vpn-relay
-ANSWERS=$DIR/answers   # ответы прошлого запуска, хранятся только на этом сервере
+NODES=/etc/vpn-relay/nodes   # по файлу на ноду, хранятся только на этом сервере
 CONF=$DIR/nginx.conf
 UNIT=/etc/systemd/system/vpn-relay.service
 
@@ -26,6 +31,9 @@ die()  { echo -e "${RED}[ОШИБКА]${RESET}  $1" >&2; if [[ -n "${2:-}" ]]; t
 trap 'echo -e "${RED}[ОШИБКА]${RESET} строка $LINENO: $BASH_COMMAND" >&2' ERR
 
 [[ $EUID -eq 0 ]] || die "Скрипт запущен не от root." "sudo bash ru_relay.sh"
+CMD="${1:-add}"
+[[ "$CMD" =~ ^(add|list|del)$ ]] || die "Неизвестная команда: $CMD" "Доступны: без параметров, list, del ИМЯ"
+mkdir -p "$NODES"; chmod 700 "$NODES"
 
 ask() { # ask <var> <вопрос> <по умолчанию>
     local v
@@ -41,15 +49,126 @@ ask() { # ask <var> <вопрос> <по умолчанию>
 valid_port() { [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
 tcp_ok()     { timeout 6 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$1" "$2" 2>/dev/null; }
 
-# Прошлые ответы — подсказки по умолчанию (Enter — оставить)
-OLD_NODE_IP6=""; OLD_TCP_PORTS="443 444 6437"; OLD_UDP_PORTS="8443"; OLD_NODE_PORT="2222"; OLD_PANEL=""
-# shellcheck disable=SC1090
-if [[ -f "$ANSWERS" ]]; then source "$ANSWERS"; fi
-ask NODE_IP6  "IPv6 зарубежной ноды" "$OLD_NODE_IP6"
-ask TCP_PORTS "TCP-порты VLESS через пробел" "$OLD_TCP_PORTS"
-ask UDP_PORTS "UDP-порты Hysteria2 («-» — не нужны)" "$OLD_UDP_PORTS"
-ask NODE_PORT "Node Port ноды" "$OLD_NODE_PORT"
-ask PANEL     "Домен или IPv4 панели" "$OLD_PANEL"
+# ── Сохранённые ноды ─────────────────────────────────────────
+# Файл ноды: N_IP6 N_TCP N_UDP N_PORT N_API N_PANEL N_PANEL_IP; N_TCP/N_UDP — пары "внешний:на_ноде"
+load() {
+    N_IP6=""; N_TCP=""; N_UDP=""; N_PORT=""; N_API=""; N_PANEL=""; N_PANEL_IP=""
+    # shellcheck disable=SC1090
+    source "$NODES/$1"
+}
+names() { find "$NODES" -maxdepth 1 -type f -printf '%f\n' | sort; }
+save() { # save <файл>
+    printf 'N_IP6=%q\nN_TCP=%q\nN_UDP=%q\nN_PORT=%q\nN_API=%q\nN_PANEL=%q\nN_PANEL_IP=%q\n' \
+        "$N_IP6" "$N_TCP" "$N_UDP" "$N_PORT" "$N_API" "$N_PANEL" "$N_PANEL_IP" > "$1"
+    chmod 600 "$1"
+}
+
+# Перенос настройки из первой версии скрипта (одна нода без имени)
+if [[ -f "$DIR/answers" && -f "$CONF" && -z "$(names)" ]]; then
+    # shellcheck disable=SC1091
+    source "$DIR/answers"
+    full() { local x o=""; for x in $1; do o+="${x%%:*}:${x##*:} "; done; echo "${o% }"; }
+    N_IP6="$OLD_NODE_IP6"; N_TCP="$(full "${OLD_TCP_PORTS//,/ }")"; N_UDP="$(full "$(sed 's/^-$//; s/,/ /g' <<<"$OLD_UDP_PORTS")")"
+    N_PORT="$OLD_NODE_PORT"; N_PANEL="$OLD_PANEL"
+    N_API="$(awk '/deny all/{print $4}' "$CONF" | head -n1)"
+    N_PANEL_IP="$(sed -n 's/.* allow \([0-9.]*\); deny all.*/\1/p' "$CONF" | head -n1)"
+    if [[ -n "$N_API" && -n "$N_PANEL_IP" ]]; then
+        save "$NODES/node1"; mv "$DIR/answers" "$DIR/answers.old"
+        ok "Настройка прошлой версии сохранена как нода «node1»."
+    fi
+fi
+
+show() { # show <имя> — порты для панели и связь
+    local m mark; load "$1"
+    echo -e "\n${BOLD}● $1${RESET}  [$N_IP6]"
+    echo "    Node Port в панели: $N_API"
+    for m in "$N_API:$N_PORT" $N_TCP; do
+        if tcp_ok "$N_IP6" "${m##*:}"; then mark="${GREEN}✔ отвечает${RESET}"; else mark="${RED}✘ не отвечает${RESET}"; fi
+        echo -e "    TCP ${m%%:*} → порт ноды ${m##*:}  $mark"
+    done
+    for m in $N_UDP; do echo "    UDP ${m%%:*} → порт ноды ${m##*:}  (UDP так не проверить)"; done
+}
+
+build() { # собрать nginx.conf из всех нод и проверить; при ошибке вернуть прежний
+    local n m body=""
+    for n in $(names); do
+        load "$n"; body+="    # $n"$'\n'
+        for m in $N_TCP; do body+="    server { listen ${m%%:*} so_keepalive=on; proxy_pass [$N_IP6]:${m##*:}; proxy_timeout 1h; tcp_nodelay on; }"$'\n'; done
+        for m in $N_UDP; do body+="    server { listen ${m%%:*} udp reuseport; proxy_pass [$N_IP6]:${m##*:}; proxy_timeout 3m; }"$'\n'; done
+        body+="    server { listen $N_API so_keepalive=on; proxy_pass [$N_IP6]:$N_PORT; proxy_timeout 1h; tcp_nodelay on; allow $N_PANEL_IP; deny all; }"$'\n'
+    done
+    if [[ -f "$CONF" ]]; then cp "$CONF" "$CONF.bak"; fi
+    cat > "$CONF" <<NGX
+# Создан ru_relay.sh — не править вручную
+load_module /usr/lib/nginx/modules/ngx_stream_module.so;
+user www-data;
+worker_processes auto;
+worker_rlimit_nofile 65535;
+pid /run/vpn-relay.pid;
+error_log /var/log/vpn-relay.log error;
+events { worker_connections 16384; }
+stream {
+    access_log off;
+    proxy_connect_timeout 10s;
+    proxy_buffer_size 32k;
+${body}}
+NGX
+    if ! nginx -t -c "$CONF" >/tmp/vpn-relay-test 2>&1; then
+        cat /tmp/vpn-relay-test
+        if [[ -f "$CONF.bak" ]]; then cp "$CONF.bak" "$CONF"; fi
+        return 1
+    fi
+}
+apply() { # reload не рвёт соединения других нод
+    if systemctl is-active --quiet vpn-relay; then systemctl reload vpn-relay; else systemctl restart vpn-relay; fi
+    sleep 2
+    systemctl is-active --quiet vpn-relay || die "Посредник не запустился." "journalctl -u vpn-relay --no-pager | tail -20"
+}
+ufw_on() { command -v ufw >/dev/null && grep -q 'Status: active' <<<"$(ufw status 2>/dev/null || true)"; }
+ufw_node() { # ufw_node allow|delete — правила загруженной ноды
+    local m d=(); if [[ $1 == delete ]]; then d=(delete); fi
+    ufw_on || return 0
+    for m in $N_TCP; do ufw "${d[@]}" allow "${m%%:*}/tcp" >/dev/null || true; done
+    for m in $N_UDP; do ufw "${d[@]}" allow "${m%%:*}/udp" >/dev/null || true; done
+    ufw "${d[@]}" allow from "$N_PANEL_IP" to any port "$N_API" proto tcp >/dev/null || true
+}
+
+if [[ $CMD == list ]]; then
+    if [[ -z "$(names)" ]]; then echo "Нод пока нет. Добавить: bash ru_relay.sh"; fi
+    for n in $(names); do show "$n"; done
+    exit 0
+fi
+if [[ $CMD == del ]]; then
+    DEL="${2:-}"
+    [[ "$DEL" =~ ^[a-z0-9_-]+$ && -f "/etc/vpn-relay/nodes/$DEL" ]] || die "Нет такой ноды: $DEL" "Имена: $(names | tr '\n' ' ')"
+    load "$DEL"; ufw_node delete
+    # Файл не стираем, а откладываем: настройку можно вернуть
+    mkdir -p /etc/vpn-relay/deleted; mv "/etc/vpn-relay/nodes/$DEL" "/etc/vpn-relay/deleted/$DEL"
+    if [[ -n "$(names)" ]]; then build || die "Конфиг не прошёл проверку."; apply
+    else systemctl disable --now vpn-relay >/dev/null 2>&1 || true; fi
+    ok "Нода «$DEL» удалена из посредника."
+    exit 0
+fi
+
+# ── Вопросы ──────────────────────────────────────────────────
+if [[ -n "$(names)" ]]; then
+    echo -e "${BOLD}Уже настроены:${RESET}"
+    for n in $(names); do load "$n"; echo "  $n  [$N_IP6]"; done
+    echo "Новое имя — добавить ноду, имя из списка — изменить её."
+fi
+ask NODE_NAME "Имя ноды латиницей, например sweden" ""
+NODE_NAME="${NODE_NAME,,}"
+[[ "$NODE_NAME" =~ ^[a-z0-9_-]{1,32}$ ]] || die "Недопустимое имя: $NODE_NAME" "Только латиница, цифры, - и _"
+D_IP6=""; D_TCP="443 444 6437"; D_UDP="8443"; D_PORT="2222"; D_API=""; D_PANEL=""
+for n in $(names); do load "$n"; D_PANEL="$N_PANEL"; done
+if [[ -f "$NODES/$NODE_NAME" ]]; then
+    load "$NODE_NAME"; D_IP6="$N_IP6"; D_TCP="$N_TCP"; D_UDP="${N_UDP:--}"; D_PORT="$N_PORT"; D_API="$N_API"; D_PANEL="$N_PANEL"
+fi
+ask NODE_IP6  "IPv6 этой ноды" "$D_IP6"
+ask TCP_PORTS "TCP-порты VLESS на ноде через пробел" "$D_TCP"
+ask UDP_PORTS "UDP-порты Hysteria2 на ноде («-» — не нужны)" "$D_UDP"
+ask NODE_PORT "Node Port на ноде" "$D_PORT"
+ask PANEL     "Домен или IPv4 панели" "$D_PANEL"
 if [[ "$UDP_PORTS" == - ]]; then UDP_PORTS=""; fi
 
 NODE_IP6="${NODE_IP6//[\[\] ]/}"
@@ -78,38 +197,43 @@ port_owner() { # port_owner tcp|udp <порт> → имя чужой прогр�
     if [[ -n "$pid" ]] && grep -qx "$pid" <<<"$OURS"; then return 0; fi
     grep -o '"[^"]*"' <<<"$line" | head -n1 | tr -d '"' || echo "неизвестная программа"
 }
-if [[ -z "${API_LISTEN:-}" ]]; then
-    API_LISTEN=$NODE_PORT
-    # Если на этом сервере уже есть своя нода на 2222 — берём следующий свободный порт
-    while [[ -n "$(port_owner tcp "$API_LISTEN")" ]]; do API_LISTEN=$((API_LISTEN + 1)); done
-fi
-declare -A SEEN=()
-SERVERS=""
-add() { # add tcp|udp <внешний> <на ноде> [api]
-    local own; valid_port "$2" && valid_port "$3" || die "Некорректный порт: $2:$3"
-    if [[ -n "${SEEN[$1$2]:-}" ]]; then die "Порт $2/$1 указан дважды."; fi
-    SEEN[$1$2]=1
-    own="$(port_owner "$1" "$2")"
-    if [[ -n "$own" ]]; then
-        die "Порт $2/$1 на этом сервере занят программой «$own»." \
-            "Если здесь стоит нода Remnawave и она не нужна: docker stop remnanode selfsteal-caddy && docker update --restart=no remnanode selfsteal-caddy. Иначе выбери другой внешний порт, например TCP_PORTS=\"8443:$3\"."
-    fi
-    if [[ $1 == tcp ]]; then
-        SERVERS+="    server { listen $2 so_keepalive=on; proxy_pass [$NODE_IP6]:$3; proxy_timeout 1h; tcp_nodelay on;"
-        if [[ "${4:-}" == api ]]; then SERVERS+=" allow $PANEL_IP; deny all;"; fi
+declare -A SEEN=()   # порты других нод и уже выбранные: "tcp443" → имя
+for n in $(names); do
+    if [[ "$n" == "$NODE_NAME" ]]; then continue; fi
+    load "$n"
+    for m in $N_TCP "$N_API"; do SEEN[tcp${m%%:*}]="$n"; done
+    for m in $N_UDP; do SEEN[udp${m%%:*}]="$n"; done
+done
+busy() { [[ -n "${SEEN[$1$2]:-}" || -n "$(port_owner "$1" "$2")" ]]; }
+pick() { # pick tcp|udp <порт на ноде> [внешний] → PICKED
+    local e="${3:-}" step=0 base=$2 own
+    valid_port "$2" || die "Некорректный порт: $2"
+    if [[ -n "$e" ]]; then
+        valid_port "$e" || die "Некорректный порт: $e"
+        own="${SEEN[$1$e]:-$(port_owner "$1" "$e")}"
+        if [[ -n "$own" ]]; then die "Внешний порт $e/$1 уже занят: $own." "Укажи другой или просто «$2» — свободный выберется сам."; fi
     else
-        SERVERS+="    server { listen $2 udp reuseport; proxy_pass [$NODE_IP6]:$3; proxy_timeout 3m;"
+        # Свободен такой же — берём его, иначе 443 → 8443, 9443, 10443...; 2222 → 3222, 4222...
+        e=$2
+        if (( base < 1024 )); then base=$((base + 7000)); fi
+        while busy "$1" "$e"; do
+            step=$((step + 1)); e=$((base + step * 1000))
+            if (( e > 65535 )); then e=$((20000 + RANDOM % 12000)); fi
+            if (( step > 500 )); then die "Не нашёл свободный порт для $2/$1."; fi
+        done
     fi
-    SERVERS+=$' }\n'
+    SEEN[$1$e]="$NODE_NAME"; PICKED=$e
 }
-for p in ${TCP_PORTS//,/ }; do add tcp "${p%%:*}" "${p##*:}"; done
-for p in ${UDP_PORTS//,/ }; do add udp "${p%%:*}" "${p##*:}"; done
-add tcp "$API_LISTEN" "$NODE_PORT" api
+ext() { if [[ "$1" == *:* ]]; then echo "${1%%:*}"; fi; }
+TCP_NEW=""; UDP_NEW=""
+for p in ${TCP_PORTS//,/ }; do pick tcp "${p##*:}" "$(ext "$p")"; TCP_NEW+="$PICKED:${p##*:} "; done
+for p in ${UDP_PORTS//,/ }; do pick udp "${p##*:}" "$(ext "$p")"; UDP_NEW+="$PICKED:${p##*:} "; done
+pick tcp "$NODE_PORT" "${API_LISTEN:-$D_API}"; API_NEW=$PICKED
 
-echo -e "\n${BOLD}Будет настроено:${RESET}"
-echo "  TCP $TCP_PORTS → [$NODE_IP6]"
-if [[ -n "$UDP_PORTS" ]]; then echo "  UDP $UDP_PORTS → [$NODE_IP6]"; fi
-echo "  Панель $PANEL_IP → порт $API_LISTEN → [$NODE_IP6]:$NODE_PORT (других не пускает)"
+echo -e "\n${BOLD}Нода «$NODE_NAME» [$NODE_IP6]:${RESET}"
+for m in $TCP_NEW; do echo "  TCP ${m%%:*} → ${m##*:}"; done
+for m in $UDP_NEW; do echo "  UDP ${m%%:*} → ${m##*:}"; done
+echo "  TCP $API_NEW → $NODE_PORT (только для панели $PANEL_IP)"
 if [[ "${ASSUME_YES:-}" != 1 ]]; then
     read -rp "Начинаем? [Y/n]: " go </dev/tty
     [[ "${go:-y}" =~ ^([Yy]|[Дд]) ]] || die "Отменено."
@@ -126,29 +250,13 @@ fi
 # Обычный nginx (порт 80) не нужен, если его поставили мы; свой сайт пользователя не трогаем
 if [[ $HAD_NGINX == n ]]; then systemctl disable --now nginx >/dev/null 2>&1 || true; fi
 
-mkdir -p "$DIR"
-printf 'OLD_NODE_IP6=%q\nOLD_TCP_PORTS=%q\nOLD_UDP_PORTS=%q\nOLD_NODE_PORT=%q\nOLD_PANEL=%q\n' \
-    "$NODE_IP6" "$TCP_PORTS" "${UDP_PORTS:--}" "$NODE_PORT" "$PANEL" > "$ANSWERS"
-chmod 600 "$ANSWERS"
-if [[ -f "$CONF" ]]; then cp "$CONF" "$CONF.bak"; fi
-cat > "$CONF" <<NGX
-# Создан ru_relay.sh
-load_module /usr/lib/nginx/modules/ngx_stream_module.so;
-user www-data;
-worker_processes auto;
-worker_rlimit_nofile 65535;
-pid /run/vpn-relay.pid;
-error_log /var/log/vpn-relay.log error;
-events { worker_connections 16384; }
-stream {
-    access_log off;
-    proxy_connect_timeout 10s;
-    proxy_buffer_size 32k;
-${SERVERS}}
-NGX
-if ! nginx -t -c "$CONF" >/tmp/vpn-relay-test 2>&1; then
-    cat /tmp/vpn-relay-test
-    if [[ -f "$CONF.bak" ]]; then mv "$CONF.bak" "$CONF"; fi
+PREV=""
+if [[ -f "$NODES/$NODE_NAME" ]]; then PREV="$(cat "$NODES/$NODE_NAME")"; load "$NODE_NAME"; ufw_node delete; fi
+N_IP6="$NODE_IP6"; N_TCP="${TCP_NEW% }"; N_UDP="${UDP_NEW% }"; N_PORT="$NODE_PORT"; N_API="$API_NEW"; N_PANEL="$PANEL"; N_PANEL_IP="$PANEL_IP"
+save "$NODES/$NODE_NAME"
+if ! build; then
+    if [[ -n "$PREV" ]]; then printf '%s\n' "$PREV" > "$NODES/$NODE_NAME"; load "$NODE_NAME"; ufw_node allow
+    else mkdir -p /etc/vpn-relay/deleted; mv "$NODES/$NODE_NAME" /etc/vpn-relay/deleted/; fi
     die "Конфиг не прошёл проверку, прежний возвращён." "Пришли вывод выше."
 fi
 
@@ -179,41 +287,27 @@ SYS
 sysctl -p /etc/sysctl.d/99-vpn-relay.conf >/dev/null 2>&1 || true
 
 # Firewall: только добавляем правила, если UFW уже включён (сам не включаем, чтобы не отрезать SSH)
-if command -v ufw >/dev/null && grep -q 'Status: active' <<<"$(ufw status 2>/dev/null || true)"; then
-    for p in ${TCP_PORTS//,/ }; do ufw allow "${p%%:*}/tcp" comment 'vpn-relay' >/dev/null; done
-    for p in ${UDP_PORTS//,/ }; do ufw allow "${p%%:*}/udp" comment 'vpn-relay' >/dev/null; done
-    ufw allow from "$PANEL_IP" to any port "$API_LISTEN" proto tcp comment 'vpn-relay panel' >/dev/null
-    ok "Правила UFW добавлены."
-fi
+load "$NODE_NAME"; ufw_node allow
 
 systemctl daemon-reload
 systemctl enable vpn-relay >/dev/null 2>&1
-systemctl restart vpn-relay
-sleep 2
-systemctl is-active --quiet vpn-relay || die "Посредник не запустился." "journalctl -u vpn-relay --no-pager | tail -20"
-ok "Посредник запущен (служба vpn-relay, стартует сам после перезагрузки)."
-
-# ── Проверка связи с нодой ───────────────────────────────────
-echo -e "\n${BOLD}Связь с нодой по IPv6:${RESET}"
-BAD=0
-for p in "$NODE_PORT" ${TCP_PORTS//,/ }; do
-    p="${p##*:}"
-    if tcp_ok "$NODE_IP6" "$p"; then echo -e "  ${GREEN}✔${RESET} порт $p отвечает"
-    else echo -e "  ${RED}✘${RESET} порт $p не отвечает"; BAD=1; fi
+apply
+for m in $N_TCP "$N_API"; do
+    [[ -n "$(ss -Hltn "( sport = :${m%%:*} )")" ]] || die "Порт ${m%%:*} не открылся." "tail -20 /var/log/vpn-relay.log"
 done
-if (( BAD )); then
-    warn "До установки ноды это нормально. После неё:"
-    echo "    $NODE_PORT не отвечает — нода не запущена, или на ней не указан посредник $MY_IP6"
-    echo "    443 и др. не отвечают, а $NODE_PORT отвечает — в панели ноде не назначен профиль"
-    echo "    Проверить ещё раз: запусти этот скрипт снова."
-fi
+ok "Посредник работает (служба vpn-relay, стартует сам после перезагрузки)."
+show "$NODE_NAME"
+echo "    (✘ до установки ноды — нормально, проверить позже: команда list)"
 
 cat <<TXT
 
 ══════ ЧТО ДАЛЬШЕ ══════
-1. На зарубежной ноде запусти node_setup.sh, IPv6 посредника: $MY_IP6
-   Зайти на неё, если дома нет IPv6:  ssh -J root@${MY_IP4:-IPv4} root@$NODE_IP6
-2. Панель → Nodes → эта нода:   Address ${MY_IP4:-IPv4 этого сервера}   Node Port $API_LISTEN
-3. Панель → Hosts → каждый хост: Address ${MY_IP4:-IPv4 этого сервера}, порт из списка выше,
-   SNI — домен зарубежной ноды (secure-web... для VLESS, secure-h2... для Hysteria2)
+1. DNS: создай ОТДЕЛЬНЫЙ домен для этой ноды, только A-запись (без AAAA, DNS only):
+     например ru-$NODE_NAME.твой-домен → ${MY_IP4:-IPv4 этого сервера}
+   Он нужен, потому что панель не разрешает двум нодам одинаковый адрес.
+2. На зарубежном сервере: node_setup.sh, IPv6 посредника: $MY_IP6
+3. Панель → Nodes: Address = этот домен, Node Port = $N_API
+4. Панель → Hosts: Address = этот домен, SNI = домен самой ноды, порты:
 TXT
+for m in $N_TCP; do echo "     inbound ${m##*:} → порт хоста ${m%%:*}"; done
+for m in $N_UDP; do echo "     inbound ${m##*:} (Hysteria2) → порт хоста ${m%%:*}"; done
