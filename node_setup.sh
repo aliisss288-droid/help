@@ -19,6 +19,9 @@
 #  Запуск:
 #   sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/aliisss288-droid/help/main/node_setup.sh)'
 #
+#  Сервер только с IPv6 (без IPv4) поддерживается: см. ru_relay.sh — посредник с IPv4 для клиентов и панели.
+#   Переменные: IPV6_ONLY=y|n (обычно определяется само), RELAY_IP6 (IPv6 посредника), USE_WARP=y|n
+#
 #  Повторный запуск безопасен: готовые шаги пропускаются или обновляются.
 #  Любой вопрос можно пропустить, задав переменную окружения заранее:
 #   NEW_USER, USER_PASS, SSH_PORT, SSH_PUBKEY, SECRET_KEY, NODE_PORT, PANEL_IP,
@@ -32,7 +35,9 @@ set -Eeuo pipefail
 SCRIPT_URL="https://raw.githubusercontent.com/aliisss288-droid/help/main/node_setup.sh"
 # Домен (или IP) панели по умолчанию: в вопросе про панель Enter подставит его.
 # Поменяй здесь один раз, если панель переедет. Пусто — спрашивать каждый раз.
-PANEL_DEFAULT="panel.freeinternet.nimeline.com"
+PANEL_DEFAULT=""
+# IPv6 сервера-посредника (ru_relay.sh) по умолчанию — спрашивается только на серверах без IPv4.
+RELAY_DEFAULT=""
 ANSWERS_FILE="/root/.node_setup_answers"   # ответы прошлого запуска на этом сервере
 NODE_DIR="/opt/remnanode"
 CERTBOT_DIR="/opt/certbot"
@@ -118,6 +123,8 @@ ask_yn() { # ask_yn <var> <prompt> <default y|n>
 
 valid_port()   { [[ "$1" =~ ^[0-9]+$ ]] && (( $1 >= 1 && $1 <= 65535 )); }
 valid_ip()     { [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/([0-9]|[12][0-9]|3[0-2]))?$ ]]; }
+valid_ip6()    { [[ "$1" =~ ^[0-9a-fA-F:]+$ && "$1" == *:*:* ]] && [[ -n "$(getent ahostsv6 "$1" 2>/dev/null || true)" ]]; }
+is_private_ip4() { [[ "$1" =~ ^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.) ]]; }
 valid_email()  { [[ "$1" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]]; }
 valid_domain() { [[ "$1" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$ ]]; }
 
@@ -169,8 +176,33 @@ get_server_ip() {
     ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -n1 || true
 }
 
+get_server_ip6() {
+    local u addr
+    for u in https://api6.ipify.org https://ipv6.icanhazip.com; do
+        addr="$(curl -6 -fsS --max-time 5 "$u" 2>/dev/null | tr -d '[:space:]' || true)"
+        if [[ "$addr" == *:*:* ]]; then echo "$addr"; return 0; fi
+    done
+    ip -6 route get 2606:4700:4700::1111 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}' | head -n1 || true
+}
+
+check_dns6() { # check_dns6 <domain> — на сервере без IPv4 нужна AAAA-запись, а A-записи быть не должно
+    local domain=$1 aaaa a go=""
+    aaaa="$(getent ahostsv6 "$domain" 2>/dev/null | awk '$1 !~ /^::ffff:/ {print $1}' | sort -u || true)"
+    a="$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1}' | head -n1 || true)"
+    if grep -qxF "$SERVER_IP6" <<<"$aaaa"; then
+        success "DNS: $domain → $SERVER_IP6 (AAAA, совпадает)"
+        if [[ -n "$a" ]]; then warn "У $domain есть ещё A-запись ($a). Удали её: сертификат выпускается по IPv6."; fi
+        return 0
+    fi
+    warn "AAAA-запись $domain → ${aaaa:-нет}, а IPv6 сервера → $SERVER_IP6 (НЕ совпадает). Сертификат не выпустится."
+    ask_yn go "Продолжить всё равно?" n
+    [[ $go == y ]] || die "Остановлено: DNS для $domain не указывает на сервер." \
+        "В DNS-панели домена создай AAAA-запись $domain → $SERVER_IP6 (DNS only, без прокси Cloudflare), подожди 5–10 минут."
+}
+
 check_dns() { # check_dns <domain>
     local domain=$1 resolved go=""
+    if [[ $IPV6_ONLY == y ]]; then check_dns6 "$domain"; return 0; fi
     if [[ -z "$SERVER_IP" ]]; then warn "IP сервера неизвестен — пропускаю проверку DNS для $domain."; return 0; fi
     resolved="$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1}' | head -n1 || true)"
     if [[ "$resolved" == "$SERVER_IP" ]]; then
@@ -214,16 +246,23 @@ is_cloudflare_ip() {
 # PANEL_IP: пусто / IP / домен (можно с https:// и портом) → IP; домен сохраняется в PANEL_HOST
 normalize_panel() {
     local v="${PANEL_IP,,}" r
-    v="${v//[[:space:]]/}"; v="${v#http://}"; v="${v#https://}"; v="${v%%/*}"; v="${v%%:*}"
+    PANEL_IP6=""
+    v="${v//[[:space:]]/}"; v="${v#http://}"; v="${v#https://}"; v="${v%%/*}"
+    if valid_ip6 "$v"; then PANEL_IP=""; PANEL_IP6="$v"; PANEL_HOST=""; return 0; fi
+    v="${v%%:*}"
     PANEL_IP="$v"; PANEL_HOST=""
     if [[ -z "$v" ]] || valid_ip "$v"; then return 0; fi
     if ! valid_domain "$v"; then warn "Это не IP и не домен: $v"; return 1; fi
     r="$(getent ahostsv4 "$v" 2>/dev/null | awk '{print $1}' | head -n1 || true)"
+    PANEL_IP6="$(getent ahostsv6 "$v" 2>/dev/null | awk '$1 !~ /^::ffff:/ {print $1}' | head -n1 || true)"
+    if [[ -z "$r" && -n "$PANEL_IP6" ]]; then
+        PANEL_HOST="$v"; PANEL_IP=""; success "Панель: $v → $PANEL_IP6"; return 0
+    fi
     if [[ -z "$r" ]]; then warn "Домен $v не резолвится — проверь написание или укажи IP."; return 1; fi
     if is_cloudflare_ip "$r"; then
         warn "Домен $v идёт через прокси Cloudflare ($r) — это не настоящий IP панели, нода будет недоступна."
         warn "Укажи IP сервера панели или домен без прокси (серое облако в Cloudflare)."
-        PANEL_IP=""; return 1
+        PANEL_IP=""; PANEL_IP6=""; return 1
     fi
     PANEL_HOST="$v"; PANEL_IP="$r"
     success "Панель: $v → $r"
@@ -319,6 +358,19 @@ retry() {
 }
 
 SERVER_IP="$(get_server_ip)"
+# Адрес из внутренней сети хостера снаружи недоступен — это не IPv4 сервера
+if [[ -n "$SERVER_IP" ]] && is_private_ip4 "$SERVER_IP"; then SERVER_IP=""; fi
+SERVER_IP6="$(get_server_ip6)"
+if [[ -z "${IPV6_ONLY:-}" ]]; then
+    IPV6_ONLY=n
+    if [[ -z "$SERVER_IP" && -n "$SERVER_IP6" ]]; then IPV6_ONLY=y; fi
+fi
+REC=A; SERVER_ADDR="${SERVER_IP:-$SERVER_IP6}"
+if [[ $IPV6_ONLY == y ]]; then
+    [[ -n "$SERVER_IP6" ]] || die "Включён режим IPV6_ONLY, но IPv6-адрес сервера не найден." "Проверь: ip -6 addr ; curl -6 https://api6.ipify.org"
+    REC=AAAA; SERVER_ADDR="$SERVER_IP6"
+    info "На сервере нет IPv4 — режим «только IPv6» ($SERVER_IP6)."
+fi
 
 # Текущие порты SSH (через них ты сейчас подключён — их не трогаем до проверки входа)
 mkdir -p /run/sshd
@@ -417,6 +469,24 @@ else
     normalize_panel || die "PANEL_IP=$PANEL_IP — не удалось определить IP панели." \
         "Укажи IP вида 1.2.3.4, домен панели без прокси Cloudflare или оставь пустым."
 fi
+
+# Сервер без IPv4: панель и клиенты с IPv4 попадают сюда только через посредника (ru_relay.sh)
+if [[ $IPV6_ONLY == y ]]; then
+    while [[ -z "${RELAY_IP6+x}" ]]; do
+        tty_read RELAY_IP6 "IPv6 сервера-посредника (его показал ru_relay.sh; «-» — без посредника)${RELAY_DEFAULT:+ [$RELAY_DEFAULT]}: "
+        case "$RELAY_IP6" in "") RELAY_IP6="$RELAY_DEFAULT" ;; -) RELAY_IP6=""; break ;; esac
+        if ! valid_ip6 "$RELAY_IP6"; then warn "Это не IPv6-адрес: $RELAY_IP6"; unset RELAY_IP6; fi
+    done
+    if [[ -n "$RELAY_IP6" ]]; then
+        valid_ip6 "$RELAY_IP6" || die "RELAY_IP6=$RELAY_IP6 — это не IPv6-адрес."
+    elif [[ -z "$PANEL_IP6" ]]; then
+        warn "Ни посредника, ни IPv6 у панели нет — панель НЕ сможет подключиться к этой ноде."
+    fi
+    # Выход в IPv4-интернет: без него через ноду откроются только сайты с IPv6
+    ask_yn USE_WARP "Подключить Cloudflare WARP для сайтов без IPv6? (иначе они не откроются; «да» — согласие с условиями Cloudflare)" y
+    SOCKS5="${SOCKS5:-n}"
+fi
+RELAY_IP6="${RELAY_IP6:-}"; USE_WARP="${USE_WARP:-n}"
 
 head_ "Протоколы"
 
@@ -564,7 +634,7 @@ if [[ $SOCKS5 == y ]]; then
     if [[ -z "${SOCKS_NODE_ADDR+x}" ]]; then
         echo "Прокси ставится на сервер-ПОСРЕДНИК (этот), а нужен он ДРУГОЙ ноде — той, до которой панель не достаёт."
         while true; do
-            tty_read SOCKS_NODE_ADDR "IP:порт той ноды, например 138.124.72.214:2222 — проверю, видит ли её этот сервер (Enter — пропустить): "
+            tty_read SOCKS_NODE_ADDR "IP:порт той ноды, например 203.0.113.10:2222 — проверю, видит ли её этот сервер (Enter — пропустить): "
             if socks_node_addr_ok; then break; fi
         done
     elif ! socks_node_addr_ok; then
@@ -576,7 +646,7 @@ SOCKS_NODE_ADDR="${SOCKS_NODE_ADDR:-}"
 
 # ── DNS-проверки ─────────────────────────────────────────────
 head_ "Проверка DNS"
-info "IP сервера: ${SERVER_IP:-не определён}"
+info "IP сервера: ${SERVER_ADDR:-не определён}"
 if [[ $USE_HY2   == y ]]; then check_dns "$HY2_DOMAIN"; fi
 if [[ $SELFSTEAL == y ]]; then check_dns "$SELFSTEAL_DOMAIN"; fi
 if [[ $USE_HY2 == n && $SELFSTEAL == n ]]; then info "Домены не требуются."; fi
@@ -596,6 +666,7 @@ cat <<EOF
   Hysteria2         : $(yn $USE_HY2)${HY2_PORT:+, порт $HY2_PORT/udp, домен $HY2_DOMAIN}
   Selfsteal         : $(yn $SELFSTEAL)${SELFSTEAL_DOMAIN:+, $SELFSTEAL_DOMAIN → 127.0.0.1:$SELFSTEAL_PORT}
   E-mail (LE)       : ${CERT_EMAIL:-—}
+  Режим IPv6        : $(yn $IPV6_ONLY)${RELAY_IP6:+, посредник $RELAY_IP6}, WARP: $(yn "$USE_WARP")
   SOCKS5 для панели : $(yn $SOCKS5)${SOCKS_PORT:+, порт $SOCKS_PORT/tcp, логин $SOCKS_USER}
 EOF
 if [[ $USE_REALITY == y && $SELFSTEAL == n ]]; then echo "  Reality SNI       : $REALITY_SNI"; fi
@@ -609,10 +680,11 @@ fi
 # Файл только для root: в нём SECRET_KEY, как и в docker-compose.yml ноды.
 {
     for v in NEW_USER SSH_PORT SSH_PUBKEY SECRET_KEY NODE_PORT PROTOCOLS TCP_PORT XHTTP_PORT GRPC_PORT \
-             HY2_PORT HY2_DOMAIN SELFSTEAL SELFSTEAL_DOMAIN SELFSTEAL_PORT REALITY_SNI CERT_EMAIL SOCKS5 SOCKS_NODE_ADDR; do
+             HY2_PORT HY2_DOMAIN SELFSTEAL SELFSTEAL_DOMAIN SELFSTEAL_PORT REALITY_SNI CERT_EMAIL SOCKS5 SOCKS_NODE_ADDR USE_WARP; do
         if [[ -n "${!v+x}" ]]; then printf '%s=%q\n' "$v" "${!v}"; fi
     done
     printf 'PANEL_IP=%q\n' "${PANEL_INPUT:-}"
+    if [[ $IPV6_ONLY == y ]]; then printf 'RELAY_IP6=%q\n' "$RELAY_IP6"; fi
 } > "$ANSWERS_FILE"
 chmod 600 "$ANSWERS_FILE"
 
@@ -801,12 +873,26 @@ systemctl enable --now docker >/dev/null 2>&1 || true
 if ! wait_until 30 docker info; then
     systemctl restart docker || true
     wait_until 30 docker info || die "Docker не запускается." \
-        "Посмотри причину: journalctl -u docker --no-pager | tail -30"
+        "Посмотри причину: journalctl -u docker --no-pager | tail -30. Если это LXC — попроси хостера включить для контейнера nesting и keyctl."
 fi
 if ! docker compose version &>/dev/null; then
     run_logged "Установка docker compose" "$APT_FIX" apt-get install "${APT_OPTS[@]}" docker-compose-plugin
 fi
 success "$(docker compose version)"
+
+# В LXC Docker может запуститься, но не суметь создать контейнер — ловим это сразу
+VIRT="$(systemd-detect-virt 2>/dev/null || true)"
+if [[ "$VIRT" == lxc* || "$VIRT" == openvz ]]; then
+    ensure_image hello-world:latest
+    LXC_OUT="$(mktemp)"
+    if ! docker run --rm --network host hello-world >"$LXC_OUT" 2>&1; then
+        cat "$LXC_OUT" >> "$INSTALL_LOG"; show_output "$LXC_OUT" 6
+        die "Docker не может запускать контейнеры внутри $VIRT." \
+            "Это настройка хостера. Напиши в поддержку: «Please enable nesting=1 and keyctl=1 for my LXC, I need Docker». Если откажут — нужен KVM-сервер."
+    fi
+    rm -f "$LXC_OUT"
+    success "Docker внутри $VIRT работает."
+fi
 
 # ============================================================
 #  4. ПОЛЬЗОВАТЕЛЬ И SSH-КЛЮЧ
@@ -858,8 +944,12 @@ head_ "Firewall (UFW)"
 for p in $CURRENT_SSH_PORTS; do ufw allow "${p}/tcp" comment 'SSH (current)' >/dev/null; done
 ufw allow "${SSH_PORT}/tcp" comment 'SSH' >/dev/null
 
-if [[ -n "${PANEL_IP:-}" ]]; then
-    ufw allow from "$PANEL_IP" to any port "$NODE_PORT" proto tcp comment 'Remnawave panel' >/dev/null
+# Без IPV6=yes ufw не создаёт правила для IPv6
+if [[ -n "$SERVER_IP6" && -f /etc/default/ufw ]]; then sed -i 's/^IPV6=.*/IPV6=yes/' /etc/default/ufw; fi
+if [[ -n "${PANEL_IP}${PANEL_IP6}${RELAY_IP6}" ]]; then
+    for a in $PANEL_IP $PANEL_IP6 $RELAY_IP6; do
+        ufw allow from "$a" to any port "$NODE_PORT" proto tcp comment 'Remnawave panel' >/dev/null
+    done
 else
     ufw allow "${NODE_PORT}/tcp" comment 'Remnawave node API' >/dev/null
 fi
@@ -955,7 +1045,7 @@ YAML
         if [[ $CERTBOT_RC -ne 0 || ! -f "$CERT_FILE" ]]; then
             show_output "$CERTBOT_OUT" 12
             die "Let's Encrypt не выдал сертификат для $HY2_DOMAIN." \
-                "1) A-запись $HY2_DOMAIN должна указывать на ${SERVER_IP:-IP сервера} (без прокси Cloudflare). 2) Порт 80 должен быть открыт у хостера. 3) Если в ответе «too many certificates» — лимит Let's Encrypt, подожди 1 час."
+                "1) ${REC}-запись $HY2_DOMAIN должна указывать на ${SERVER_ADDR:-IP сервера} (без прокси Cloudflare). 2) Порт 80 должен быть открыт у хостера. 3) Если в ответе «too many certificates» — лимит Let's Encrypt, подожди 1 час."
         fi
         success "Сертификат выпущен: $CERTBOT_DIR/certs/live/$HY2_DOMAIN/"
     fi
@@ -1002,6 +1092,12 @@ if [[ -s "$NODE_DIR/docker-compose.yml" ]]; then
 fi
 
 mkdir -p /var/log/remnanode
+# В LXC нельзя поднять лимит файлов выше, чем разрешил хостер, — иначе контейнер не стартует
+NOFILE=1048576
+if [[ "$VIRT" == lxc* || "$VIRT" == openvz ]]; then
+    HARD="$(ulimit -Hn)"
+    if [[ "$HARD" =~ ^[0-9]+$ ]] && (( HARD < NOFILE )); then NOFILE=$HARD; fi
+fi
 {
 cat <<YAML
 services:
@@ -1015,8 +1111,8 @@ services:
       - NET_ADMIN
     ulimits:
       nofile:
-        soft: 1048576
-        hard: 1048576
+        soft: ${NOFILE}
+        hard: ${NOFILE}
     environment:
       NODE_PORT: "${NODE_PORT}"
       SECRET_KEY: "${SECRET_KEY}"
@@ -1218,6 +1314,9 @@ if [[ $SELFSTEAL == y ]]; then
     # порт 80 — наружу, для выпуска сертификата и редиректа.
     # E-mail — только внутри issuer acme (рядом с ним Caddy не допускает «tls <email>»).
     # admin off — без него Caddy в network_mode: host может уйти в цикл перезапусков.
+    # Без IPv4 порт 80 должен слушать IPv6, иначе Let's Encrypt не достучится
+    CADDY_PUBLIC_BIND="0.0.0.0"
+    if [[ $IPV6_ONLY == y ]]; then CADDY_PUBLIC_BIND="[::]"; fi
     CADDY_ACME_EMAIL=""
     if [[ -n "$CERT_EMAIL" ]]; then CADDY_ACME_EMAIL=$'\t\t\temail '"$CERT_EMAIL"$'\n'; fi
     cat > "$CADDY_DIR/Caddyfile" <<EOF
@@ -1232,7 +1331,7 @@ if [[ $SELFSTEAL == y ]]; then
 }
 
 http://${SELFSTEAL_DOMAIN} {
-	bind 0.0.0.0
+	bind ${CADDY_PUBLIC_BIND}
 	redir https://${SELFSTEAL_DOMAIN}{uri} permanent
 }
 
@@ -1260,7 +1359,7 @@ ${CADDY_ACME_EMAIL}			disable_tlsalpn_challenge
 }
 
 :80 {
-	bind 0.0.0.0
+	bind ${CADDY_PUBLIC_BIND}
 	respond 204
 }
 EOF
@@ -1298,7 +1397,7 @@ YAML
     else
         echo "------ логи Caddy ------"; docker logs --tail 15 selfsteal-caddy 2>&1 || true; echo "------------------------"
         warn "Сертификат для $SELFSTEAL_DOMAIN пока не получен. Caddy продолжит пытаться сам."
-        warn "Проверь: A-запись $SELFSTEAL_DOMAIN → ${SERVER_IP:-IP сервера}, порт 80 открыт у хостера."
+        warn "Проверь: ${REC}-запись $SELFSTEAL_DOMAIN → ${SERVER_ADDR:-IP сервера}, порт 80 открыт у хостера."
     fi
 fi
 
@@ -1424,13 +1523,74 @@ JSON
 vless_inbound() { # vless_inbound <tag> <port> <stream-json>
     cat <<JSON
 {
-  "tag": "$1", "port": $2, "listen": "0.0.0.0", "protocol": "vless",
+  "tag": "$1", "port": $2, "listen": "${XRAY_LISTEN}", "protocol": "vless",
   "settings": { "clients": [], "decryption": "none" },
   "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"] },
   "streamSettings": $3
 }
 JSON
 }
+
+XRAY_LISTEN="0.0.0.0"
+if [[ $IPV6_ONLY == y ]]; then XRAY_LISTEN="::"; fi
+
+# ── WARP: выход в IPv4 с сервера без IPv4 ────────────────────
+# Xray сам поднимает WireGuard-туннель к Cloudflare по IPv6 (без модулей ядра — работает в LXC).
+WARP_FILE="$NODE_DIR/.warp"
+WARP_ENDPOINT="[2606:4700:d0::a29f:c001]:2408"
+warp_register() {
+    local key priv pub resp
+    key="$(mktemp)"
+    openssl genpkey -algorithm X25519 -out "$key" 2>/dev/null
+    priv="$(openssl pkey -in "$key" -outform DER | tail -c 32 | base64 -w0)"
+    pub="$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | base64 -w0)"
+    rm -f "$key"
+    resp="$(curl -fsS --max-time 20 -X POST https://api.cloudflareclient.com/v0a2158/reg \
+        -H 'User-Agent: okhttp/3.12.1' -H 'CF-Client-Version: a-6.10-2158' -H 'Content-Type: application/json' \
+        -d "{\"key\":\"$pub\",\"install_id\":\"\",\"fcm_token\":\"\",\"tos\":\"$(date -u +%FT%T.000Z)\",\"type\":\"Android\",\"model\":\"PC\",\"locale\":\"en_US\"}" \
+        2>>"$INSTALL_LOG")" || return 1
+    warp_save "$priv" "$resp"
+}
+warp_save() { # warp_save <приватный ключ> <ответ API>
+    local v4 peer cid reserved
+    v4="$(jq -r '(.result // .).config.interface.addresses.v4 // empty' <<<"$2" 2>/dev/null)" || return 1
+    peer="$(jq -r '(.result // .).config.peers[0].public_key // empty' <<<"$2")" || return 1
+    cid="$(jq -r '(.result // .).config.client_id // empty' <<<"$2")" || return 1
+    [[ -n "$v4" && -n "$peer" && -n "$cid" ]] || return 1
+    reserved="$(base64 -d <<<"$cid" | od -An -tu1 | xargs | tr ' ' ',')"
+    printf 'WARP_PRIVATE=%q\nWARP_V4=%q\nWARP_PEER=%q\nWARP_RESERVED=%q\n' "$1" "$v4" "$peer" "$reserved" > "$WARP_FILE"
+    chmod 600 "$WARP_FILE"
+}
+warp_outbound() {
+    cat <<JSON
+{ "tag": "WARP", "protocol": "wireguard", "targetStrategy": "ForceIPv4", "settings": {
+    "secretKey": "${WARP_PRIVATE}", "address": ["${WARP_V4%/*}/32"], "noKernelTun": true, "mtu": 1280,
+    "reserved": [${WARP_RESERVED}],
+    "peers": [{ "publicKey": "${WARP_PEER}", "endpoint": "${WARP_ENDPOINT}", "allowedIPs": ["0.0.0.0/0"], "keepAlive": 25 }] } }
+JSON
+}
+# Проверка туннеля ядром Xray из контейнера ноды
+warp_works() {
+    local bin port=$((30000 + RANDOM % 20000)) out
+    bin="$(docker exec remnanode sh -c 'command -v rw-core || command -v xray' 2>/dev/null)" || return 1
+    printf '{"log":{"loglevel":"warning"},"inbounds":[{"listen":"127.0.0.1","port":%s,"protocol":"socks","settings":{"auth":"noauth"}}],"outbounds":[%s]}' \
+        "$port" "$(warp_outbound)" | docker exec -i remnanode timeout 25 "$bin" run -c stdin: >>"$INSTALL_LOG" 2>&1 &
+    sleep 5
+    out="$(curl -s --max-time 15 -x "socks5://127.0.0.1:$port" https://1.1.1.1/cdn-cgi/trace || true)"
+    grep -q '^warp=\(on\|plus\)' <<<"$out"
+}
+WARP_OK=n
+if [[ $IPV6_ONLY == y && $USE_WARP == y ]]; then
+    if [[ -f "$WARP_FILE" ]] || retry 3 warp_register; then
+        # shellcheck disable=SC1090
+        source "$WARP_FILE"
+        WARP_OK=y
+        if warp_works; then success "WARP работает — сайты без IPv6 будут открываться."
+        else warn "WARP зарегистрирован, но проверка туннеля не прошла. Если сайты без IPv6 не откроются — запусти скрипт ещё раз, удалив $WARP_FILE"; fi
+    else
+        warn "Не удалось зарегистрировать WARP — через ноду откроются только сайты с IPv6. Повтори запуск позже."
+    fi
+fi
 
 INBOUNDS=()
 if [[ $USE_TCP == y ]]; then
@@ -1447,7 +1607,7 @@ fi
 if [[ $USE_HY2 == y ]]; then
     INBOUNDS+=("$(cat <<JSON
 {
-  "tag": "HYSTERIA-BBR", "port": ${HY2_PORT}, "listen": "0.0.0.0", "protocol": "hysteria",
+  "tag": "HYSTERIA-BBR", "port": ${HY2_PORT}, "listen": "${XRAY_LISTEN}", "protocol": "hysteria",
   "settings": { "clients": [], "version": 2 },
   "streamSettings": {
     "network": "hysteria",
@@ -1468,19 +1628,30 @@ JSON
 fi
 
 INBOUNDS_JSON="$(IFS=,; echo "${INBOUNDS[*]}")"
+DIRECT_JSON='{ "tag": "DIRECT", "protocol": "freedom" }'
+ROUTE_HEAD=""; ROUTE_TAIL=""; EXTRA_OUT=""
+if [[ $IPV6_ONLY == y ]]; then
+    DIRECT_JSON='{ "tag": "DIRECT", "protocol": "freedom", "streamSettings": { "sockopt": { "domainStrategy": "UseIPv6" } } }'
+fi
+if [[ $WARP_OK == y ]]; then
+    # Есть IPv6 у сайта — напрямую, иначе через WARP. IPOnDemand нужен, чтобы домен проверялся по IP.
+    EXTRA_OUT=", $(warp_outbound)"
+    ROUTE_HEAD='"domainStrategy": "IPOnDemand",'
+    ROUTE_TAIL=', { "ip": ["::/0"], "outboundTag": "DIRECT" }, { "network": "tcp,udp", "outboundTag": "WARP" }'
+fi
 PROFILE_RAW=$(cat <<JSON
 {
   "log": { "loglevel": "none" },
   "inbounds": [ ${INBOUNDS_JSON} ],
   "outbounds": [
-    { "tag": "DIRECT", "protocol": "freedom" },
-    { "tag": "BLOCK", "protocol": "blackhole" }
+    ${DIRECT_JSON},
+    { "tag": "BLOCK", "protocol": "blackhole" }${EXTRA_OUT}
   ],
-  "routing": {
+  "routing": { ${ROUTE_HEAD}
     "rules": [
       { "ip": ["geoip:private"], "outboundTag": "BLOCK" },
       { "domain": ["geosite:private"], "outboundTag": "BLOCK" },
-      { "protocol": ["bittorrent"], "outboundTag": "BLOCK" }
+      { "protocol": ["bittorrent"], "outboundTag": "BLOCK" }${ROUTE_TAIL}
     ]
   }
 }
@@ -1578,7 +1749,7 @@ else
     if { : </dev/tty; } 2>/dev/null; then
         echo
         echo -e "${BOLD}${YELLOW}Последний шаг. Открой НОВОЕ окно терминала (это не закрывай!) и проверь вход:${RESET}"
-        echo -e "    ${BOLD}ssh -p ${SSH_PORT} ${NEW_USER}@${SERVER_IP:-<IP>}${RESET}"
+        echo -e "    ${BOLD}ssh -p ${SSH_PORT} ${NEW_USER}@${SERVER_ADDR:-<IP>}${RESET}"
         echo -e "Если не ответить за 10 минут — старый порт останется открытым (безопасный вариант)."
         read -r -t 600 -p "Вход по порту ${SSH_PORT} работает? Закрыть старый порт ${OLD_PORTS% }? [y/N]: " ANS </dev/tty || true
         echo
@@ -1629,7 +1800,7 @@ fi
 if [[ $SELFSTEAL == y ]]; then
     check "Caddy (Selfsteal) запущен" "docker logs --tail 30 selfsteal-caddy" \
         bash -c "[[ \$(docker inspect -f '{{.State.Running}}' selfsteal-caddy) == true ]]"
-    check "Сертификат Selfsteal получен" "A-запись $SELFSTEAL_DOMAIN → ${SERVER_IP:-IP}; через пару минут: docker logs selfsteal-caddy" caddy_cert_ready
+    check "Сертификат Selfsteal получен" "${REC}-запись $SELFSTEAL_DOMAIN → ${SERVER_ADDR:-IP}; через пару минут: docker logs selfsteal-caddy" caddy_cert_ready
     check "Сайт отвечает на 127.0.0.1:$SELFSTEAL_PORT" "docker logs --tail 30 selfsteal-caddy" caddy_https_ok
 fi
 check "Профиль для панели создан" "запусти скрипт ещё раз" jq -e '.inbounds | length > 0' "$NODE_DIR/profile.json"
@@ -1647,8 +1818,8 @@ check "SSH слушает порт $SSH_PORT" "ss -tlnp | grep ssh ; journalctl 
 # ============================================================
 {
 echo "===== Remnawave node setup — $(date '+%F %T') ====="
-echo "IP сервера      : ${SERVER_IP:-?}"
-echo "SSH             : ssh -p ${SSH_PORT} ${NEW_USER}@${SERVER_IP:-<IP>}"
+echo "IP сервера      : ${SERVER_ADDR:-?}"
+echo "SSH             : ssh -p ${SSH_PORT} ${NEW_USER}@${SERVER_ADDR:-<IP>}"
 if [[ $SSH_CLOSED_OLD == n && -n "$OLD_PORTS" ]]; then echo "                  (старый порт ${OLD_PORTS% } пока тоже открыт)"; fi
 echo "Node Port       : ${NODE_PORT}${PANEL_IP:+ (открыт только для ${PANEL_IP}${PANEL_HOST:+ = ${PANEL_HOST}})}"
 if [[ -n "$PANEL_HOST" ]]; then
@@ -1666,6 +1837,8 @@ if [[ $USE_REALITY == y ]]; then
     echo "Reality shortId : ${SHORT_ID}"
 fi
 if [[ $SELFSTEAL == y ]]; then echo "Selfsteal       : ${SELFSTEAL_DOMAIN} → 127.0.0.1:${SELFSTEAL_PORT} (${CADDY_DIR})"; fi
+if [[ -n "$RELAY_IP6" ]]; then echo "Посредник       : $RELAY_IP6 (в панели адрес ноды и хостов — IPv4 посредника)"; fi
+if [[ $IPV6_ONLY == y ]]; then echo "WARP (IPv4)     : $(yn $WARP_OK)"; fi
 echo "Нода            : ${NODE_DIR}/docker-compose.yml"
 echo "Профиль панели  : ${NODE_DIR}/profile.json"
 if [[ $SOCKS_OK == y && -f /root/socks5-proxy.txt ]]; then
@@ -1688,8 +1861,13 @@ echo "  1. Config Profiles → создать профиль и вставить
 echo "     Файл читается только через sudo — в нём приватный ключ Reality."
 echo "  2. Nodes → у этой ноды выбрать профиль и отметить inbound'ы."
 echo "  3. Hosts → создать хост для каждого inbound'а."
+if [[ -n "$RELAY_IP6" ]]; then
+    echo -e "  ${BOLD}Важно:${RESET} и у ноды (Address), и у хостов указывай IPv4 посредника, а не адрес этого сервера."
+    echo "  SNI в хостах при этом остаётся доменом этого сервера."
+fi
 if [[ $SELFSTEAL == y ]]; then
     echo "  После шага 2 нода запустит Xray на порту 443, и тогда https://${SELFSTEAL_DOMAIN} откроется в браузере."
+    if [[ $IPV6_ONLY == y ]]; then echo "  (только с устройства, у которого есть IPv6)"; fi
     echo "  Проверка: curl -sI https://${SELFSTEAL_DOMAIN} | head -1   → HTTP/2 200"
 fi
 echo
