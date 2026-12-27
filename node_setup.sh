@@ -1806,11 +1806,16 @@ if [[ -n "$OLD_PORTS" ]]; then
     for p in $OLD_PORTS; do echo "Port $p" >> "$TEMP_OLD"; done
 fi
 
-if ! sshd -t 2>>"$INSTALL_LOG"; then
+# Папка /run/sshd исчезает, когда служба ssh останавливается (например, при обновлении пакетов),
+# а без неё sshd -t считает ошибочным любой конфиг
+sshd_test() { mkdir -p /run/sshd; chmod 755 /run/sshd; sshd -t; }
+SSHD_ERR="$(sshd_test 2>&1)" || SSHD_BAD=y
+if [[ "${SSHD_BAD:-n}" == y ]]; then
+    echo "$SSHD_ERR"
     rm -f "$TEMP_OLD" /etc/ssh/sshd_config.d/00-node-setup.conf
     cp "$(ls -t "${SSHD_CONFIG}".bak.* | head -n1)" "$SSHD_CONFIG"
     die "Новый конфиг sshd не прошёл проверку — откатил изменения, SSH работает как раньше." \
-        "Пришли вывод: sshd -t"
+        "Причина — в строках выше. Пришли их вместе с выводом: sshd -t"
 fi
 
 # Служба SSH: в Ubuntu/Debian — ssh, в RHEL-подобных — sshd
@@ -1841,7 +1846,7 @@ restart_sshd
 # Вход root отключаем полностью, только когда доказано, что новый пользователь входит сам
 disable_root_login() {
     printf 'PermitRootLogin no\nPasswordAuthentication no\n' > /etc/ssh/sshd_config.d/00-disable-root.conf
-    if sshd -t 2>>"$INSTALL_LOG"; then
+    if sshd_test; then
         restart_sshd; success "Вход root по SSH отключён. Только «$NEW_USER» и только по ключу."
     else
         rm -f /etc/ssh/sshd_config.d/00-disable-root.conf; warn "Не удалось отключить вход root — проверь: sshd -t"
