@@ -1838,6 +1838,16 @@ restart_sshd() {
 }
 restart_sshd
 
+# Вход root отключаем полностью, только когда доказано, что новый пользователь входит сам
+disable_root_login() {
+    printf 'PermitRootLogin no\nPasswordAuthentication no\n' > /etc/ssh/sshd_config.d/00-disable-root.conf
+    if sshd -t 2>>"$INSTALL_LOG"; then
+        restart_sshd; success "Вход root по SSH отключён. Только «$NEW_USER» и только по ключу."
+    else
+        rm -f /etc/ssh/sshd_config.d/00-disable-root.conf; warn "Не удалось отключить вход root — проверь: sshd -t"
+    fi
+}
+
 SSH_CLOSED_OLD=n
 if ! wait_until 15 tcp_listen "$SSH_PORT"; then
     warn "SSH НЕ слушает порт $SSH_PORT! Старый порт (${OLD_PORTS:-22}) оставлен — доступ не потерян."
@@ -1845,6 +1855,8 @@ if ! wait_until 15 tcp_listen "$SSH_PORT"; then
 elif [[ -z "$OLD_PORTS" ]]; then
     SSH_CLOSED_OLD=y
     success "SSH слушает порт $SSH_PORT."
+    # Скрипт запущен через sudo из-под нового пользователя — значит, его вход уже работает
+    if [[ "${SUDO_USER:-}" == "$NEW_USER" ]]; then disable_root_login; fi
 else
     success "SSH слушает порты: $SSH_PORT (новый) и ${OLD_PORTS% } (временно, для страховки)."
     ANS=""
@@ -1858,6 +1870,7 @@ else
     fi
     if [[ "${ANS,,}" =~ ^(y|yes|д|да)$ ]]; then
         rm -f "$TEMP_OLD"
+        disable_root_login
         restart_sshd
         for p in $OLD_PORTS; do ufw delete allow "${p}/tcp" >/dev/null 2>&1 || true; done
         ufw delete allow OpenSSH >/dev/null 2>&1 || true
@@ -1870,6 +1883,7 @@ else
         if [[ -n "$SSH_UNIT" ]]; then RESTART_HINT+=" && sudo systemctl restart $SSH_UNIT"; fi
         echo "    sudo rm -f $TEMP_OLD && $RESTART_HINT"
         for p in $OLD_PORTS; do echo "    sudo ufw delete allow ${p}/tcp"; done
+        echo "    printf 'PermitRootLogin no\\nPasswordAuthentication no\\n' | sudo tee /etc/ssh/sshd_config.d/00-disable-root.conf   # вход root"
     fi
 fi
 
