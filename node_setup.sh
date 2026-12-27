@@ -19,8 +19,11 @@
 #  Запуск:
 #   sudo bash -c 'bash <(curl -fsSL https://raw.githubusercontent.com/aliisss288-droid/help/main/node_setup.sh)'
 #
-#  Сервер только с IPv6 (без IPv4) поддерживается: см. ru_relay.sh — посредник с IPv4 для клиентов и панели.
-#   Переменные: IPV6_ONLY=y|n (обычно определяется само), RELAY_IP6 (IPv6 посредника), USE_WARP=y|n
+#  Сервер только с IPv6 (без IPv4) поддерживается: адрес определяется сам.
+#   IPv4, IPv6 или оба сразу — вопросы те же. На сервере без IPv4 сайты без IPv6 идут через Cloudflare WARP.
+#   КАСКАД (клиент → RU-нода → эта нода): выбери протокол 6 «Мост». Скрипт выведет готовые куски для профиля RU-ноды.
+#   Переменные: PROTOCOLS=bridge, NODE_TAG (SE01), RU_ADDR (IP RU-сервера), RU_API_PORT, BRIDGE_PORT,
+#   IPV6_ONLY=y|n, USE_WARP=y|n
 #
 #  Повторный запуск безопасен: готовые шаги пропускаются или обновляются.
 #  Любой вопрос можно пропустить, задав переменную окружения заранее:
@@ -36,8 +39,6 @@ SCRIPT_URL="https://raw.githubusercontent.com/aliisss288-droid/help/main/node_se
 # Домен (или IP) панели по умолчанию: в вопросе про панель Enter подставит его.
 # Поменяй здесь один раз, если панель переедет. Пусто — спрашивать каждый раз.
 PANEL_DEFAULT=""
-# IPv6 сервера-посредника (ru_relay.sh) по умолчанию — спрашивается только на серверах без IPv4.
-RELAY_DEFAULT=""
 ANSWERS_FILE="/root/.node_setup_answers"   # ответы прошлого запуска на этом сервере
 NODE_DIR="/opt/remnanode"
 CERTBOT_DIR="/opt/certbot"
@@ -468,6 +469,14 @@ while true; do
     SECRET_KEY=""
 done
 
+# Метки inbound'ов в панели не могут повторяться у разных нод — поэтому у каждой ноды своё имя
+while true; do
+    ask NODE_TAG "Короткое имя ноды для панели, у каждой своё (например SE01)"
+    NODE_TAG="${NODE_TAG^^}"
+    if [[ "$NODE_TAG" =~ ^[A-Z0-9_]{2,12}$ ]]; then break; fi
+    warn "Только латиница, цифры и _, от 2 до 12 символов."; NODE_TAG=""
+done
+
 ask_tcp_port NODE_PORT "Node Port (порт API ноды, как в панели)" "2222" "Node API"
 
 # Панель: можно IP или домен. UFW понимает только IP, поэтому домен переводим в IP.
@@ -490,33 +499,16 @@ else
         "Укажи IP вида 1.2.3.4, домен панели без прокси Cloudflare или оставь пустым."
 fi
 
-# Сервер без IPv4: панель и клиенты с IPv4 попадают сюда только через посредника (ru_relay.sh)
-if [[ $IPV6_ONLY == y ]]; then
-    while [[ -z "${RELAY_IP6+x}" ]]; do
-        tty_read RELAY_IP6 "IPv6 сервера-посредника (его показал ru_relay.sh; «-» — без посредника)${RELAY_DEFAULT:+ [$RELAY_DEFAULT]}: "
-        case "$RELAY_IP6" in "") RELAY_IP6="$RELAY_DEFAULT" ;; -) RELAY_IP6=""; break ;; esac
-        if ! valid_ip6 "$RELAY_IP6"; then warn "Это не IPv6-адрес: $RELAY_IP6"; unset RELAY_IP6; fi
-    done
-    if [[ -n "$RELAY_IP6" ]]; then
-        valid_ip6 "$RELAY_IP6" || die "RELAY_IP6=$RELAY_IP6 — это не IPv6-адрес."
-    elif [[ -z "$PANEL_IP6" ]]; then
-        warn "Ни посредника, ни IPv6 у панели нет — панель НЕ сможет подключиться к этой ноде."
-    fi
-    # Выход в IPv4-интернет: без него через ноду откроются только сайты с IPv6
-    ask_yn USE_WARP "Подключить Cloudflare WARP для сайтов без IPv6? (иначе они не откроются; «да» — согласие с условиями Cloudflare)" y
-    SOCKS5="${SOCKS5:-n}"
-fi
-RELAY_IP6="${RELAY_IP6:-}"; USE_WARP="${USE_WARP:-n}"
-
 head_ "Протоколы"
 
-USE_TCP=n; USE_XHTTP=n; USE_GRPC=n; USE_HY2=n
+USE_TCP=n; USE_XHTTP=n; USE_GRPC=n; USE_HY2=n; USE_BRIDGE=n
 if [[ -z "${PROTOCOLS:-}" ]]; then
-    echo "  1) VLESS TCP Reality   — proxy (443)"
-    echo "  2) VLESS XHTTP Reality — bg (444)"
-    echo "  3) VLESS gRPC Reality  — bg-2 (6437)"
+    echo "  1) VLESS TCP Reality   (443)"
+    echo "  2) VLESS XHTTP Reality (444)"
+    echo "  3) VLESS gRPC Reality  (6437)"
     echo "  4) Hysteria2           — UDP 8443"
-    echo "  5) Все протоколы"
+    echo "  5) Все протоколы (1–4) — клиенты подключаются прямо к этой ноде"
+    echo "  6) Мост для каскада    — клиент → RU-нода → эта нода (443)"
     tty_read PROTOCOLS "Какие включить? Номера через пробел или запятую [1]: "
     PROTOCOLS=${PROTOCOLS:-1}
 fi
@@ -527,16 +519,19 @@ for p in ${PROTOCOLS//,/ }; do
         3|grpc)           USE_GRPC=y ;;
         4|hy2|hysteria2)  USE_HY2=y ;;
         5|all|все)        USE_TCP=y; USE_XHTTP=y; USE_GRPC=y; USE_HY2=y ;;
-        *) die "Неизвестный протокол: $p" "Вводи номера 1–5 через пробел, например: 1 2 4" ;;
+        6|bridge|мост)    USE_BRIDGE=y ;;
+        *) die "Неизвестный протокол: $p" "Вводи номера 1–6 через пробел, например: 1 2 4" ;;
     esac
 done
 
 USE_REALITY=n
-if [[ $USE_TCP == y || $USE_XHTTP == y || $USE_GRPC == y ]]; then USE_REALITY=y; fi
+if [[ $USE_TCP == y || $USE_XHTTP == y || $USE_GRPC == y || $USE_BRIDGE == y ]]; then USE_REALITY=y; fi
+BRIDGE_ONLY=n
+if [[ $USE_BRIDGE == y && $USE_TCP$USE_XHTTP$USE_GRPC$USE_HY2 == nnnn ]]; then BRIDGE_ONLY=y; fi
 
-if [[ $USE_TCP   == y ]]; then ask_tcp_port TCP_PORT   "Порт VLESS TCP Reality (proxy)"  "443"  "proxy (TCP)"; fi
-if [[ $USE_XHTTP == y ]]; then ask_tcp_port XHTTP_PORT "Порт VLESS XHTTP Reality (bg)"   "444"  "bg (XHTTP)"; fi
-if [[ $USE_GRPC  == y ]]; then ask_tcp_port GRPC_PORT  "Порт VLESS gRPC Reality (bg-2)"  "6437" "bg-2 (gRPC)"; fi
+if [[ $USE_TCP   == y ]]; then ask_tcp_port TCP_PORT   "Порт VLESS TCP Reality"  "443"  "proxy (TCP)"; fi
+if [[ $USE_XHTTP == y ]]; then ask_tcp_port XHTTP_PORT "Порт VLESS XHTTP Reality"   "444"  "bg (XHTTP)"; fi
+if [[ $USE_GRPC  == y ]]; then ask_tcp_port GRPC_PORT  "Порт VLESS gRPC Reality"  "6437" "bg-2 (gRPC)"; fi
 
 if [[ $USE_HY2 == y ]]; then
     while true; do
@@ -545,6 +540,46 @@ if [[ $USE_HY2 == y ]]; then
         warn "Некорректный порт."; HY2_PORT=""
     done
     ask_domain HY2_DOMAIN "Домен для сертификата Hysteria2 (например secure-h2.de01.domain.com)"
+fi
+
+if [[ $USE_BRIDGE == y ]]; then
+    ask_tcp_port BRIDGE_PORT "Порт моста" "$( [[ -z "${USED_TCP[443]:-}" ]] && echo 443 || echo 7443 )" "мост"
+fi
+
+# RU-сервер: через него идут клиенты (мост) и панель (если у этой ноды нет IPv4)
+if [[ $USE_BRIDGE == y || $IPV6_ONLY == y ]]; then
+    while [[ -z "${RU_ADDR+x}" ]]; do
+        if [[ -n "$SERVER_IP6" ]]; then tty_read RU_ADDR "IPv6 RU-сервера (на нём: ip -6 addr; «-» — без RU-сервера): "
+        else tty_read RU_ADDR "IPv4 RU-сервера («-» — без RU-сервера): "; fi
+        RU_ADDR="${RU_ADDR//[[:space:]]/}"
+        if [[ "$RU_ADDR" == - ]]; then RU_ADDR=""; break; fi
+        if ! valid_ip6 "$RU_ADDR" && ! valid_ip "$RU_ADDR"; then warn "Это не IP-адрес: $RU_ADDR"; unset RU_ADDR; continue; fi
+        if [[ "$RU_ADDR" != *:* && $IPV6_ONLY == y ]]; then warn "У этого сервера нет IPv4 — нужен именно IPv6 RU-сервера."; unset RU_ADDR; fi
+    done
+    if [[ -n "$RU_ADDR" ]]; then
+        valid_ip6 "$RU_ADDR" || valid_ip "$RU_ADDR" || die "RU_ADDR=$RU_ADDR — это не IP-адрес."
+        if [[ "$RU_ADDR" == "$SERVER_IP6" || "$RU_ADDR" == "$SERVER_IP" ]]; then
+            die "$RU_ADDR — это адрес ЭТОГО сервера, а нужен адрес RU-сервера." "Посмотри на RU-сервере: ip -6 addr"
+        fi
+        while true; do
+            ask RU_API_PORT "Порт на RU-сервере, через который панель видит эту ноду (у каждой ноды свой)" "2223"
+            if valid_port "$RU_API_PORT"; then break; fi
+            warn "Некорректный порт."; RU_API_PORT=""
+        done
+    elif [[ $IPV6_ONLY == y && -z "$PANEL_IP6" ]]; then
+        warn "Ни RU-сервера, ни IPv6 у панели нет — панель НЕ сможет подключиться к этой ноде."
+    fi
+fi
+RU_ADDR="${RU_ADDR:-}"
+if [[ $IPV6_ONLY == y ]]; then
+    # Выход в IPv4-интернет: без него через ноду откроются только сайты с IPv6
+    ask_yn USE_WARP "Подключить Cloudflare WARP для сайтов без IPv6? (иначе они не откроются; «да» — согласие с условиями Cloudflare)" y
+    SOCKS5="${SOCKS5:-n}"
+fi
+USE_WARP="${USE_WARP:-n}"
+if [[ $BRIDGE_ONLY == y ]]; then
+    # К мосту подключается только RU-нода: свой домен и сайт-заглушка не нужны
+    SELFSTEAL="${SELFSTEAL:-n}"; SOCKS5="${SOCKS5:-n}"; REALITY_SNI="${REALITY_SNI:-www.microsoft.com}"
 fi
 
 head_ "Selfsteal"
@@ -678,15 +713,17 @@ cat <<EOF
   Пользователь      : $NEW_USER
   SSH-порт          : $SSH_PORT (сейчас: ${CURRENT_SSH_PORTS% })
   SSH-ключ          : ${SSH_PUBKEY:0:40}...
+  Имя ноды          : $NODE_TAG
   SECRET_KEY        : ${SECRET_KEY:0:12}... (${#SECRET_KEY} симв.)
   Node Port         : $NODE_PORT ${PANEL_IP:+(только с $PANEL_IP${PANEL_HOST:+ = $PANEL_HOST})}
   VLESS TCP         : $(yn $USE_TCP)${TCP_PORT:+, порт $TCP_PORT/tcp}
   VLESS XHTTP       : $(yn $USE_XHTTP)${XHTTP_PORT:+, порт $XHTTP_PORT/tcp}
   VLESS gRPC        : $(yn $USE_GRPC)${GRPC_PORT:+, порт $GRPC_PORT/tcp}
+  Мост (каскад)     : $(yn $USE_BRIDGE)${BRIDGE_PORT:+, порт $BRIDGE_PORT/tcp}${RU_ADDR:+, RU-сервер $RU_ADDR}
   Hysteria2         : $(yn $USE_HY2)${HY2_PORT:+, порт $HY2_PORT/udp, домен $HY2_DOMAIN}
   Selfsteal         : $(yn $SELFSTEAL)${SELFSTEAL_DOMAIN:+, $SELFSTEAL_DOMAIN → 127.0.0.1:$SELFSTEAL_PORT}
   E-mail (LE)       : ${CERT_EMAIL:-—}
-  Режим IPv6        : $(yn $IPV6_ONLY)${RELAY_IP6:+, посредник $RELAY_IP6}, WARP: $(yn "$USE_WARP")
+  Адреса сервера    : IPv4 ${SERVER_IP:-нет}, IPv6 ${SERVER_IP6:-нет}, WARP: $(yn "$USE_WARP")
   SOCKS5 для панели : $(yn $SOCKS5)${SOCKS_PORT:+, порт $SOCKS_PORT/tcp, логин $SOCKS_USER}
 EOF
 if [[ $USE_REALITY == y && $SELFSTEAL == n ]]; then echo "  Reality SNI       : $REALITY_SNI"; fi
@@ -700,11 +737,11 @@ fi
 # Файл только для root: в нём SECRET_KEY, как и в docker-compose.yml ноды.
 {
     for v in NEW_USER SSH_PORT SSH_PUBKEY SECRET_KEY NODE_PORT PROTOCOLS TCP_PORT XHTTP_PORT GRPC_PORT \
-             HY2_PORT HY2_DOMAIN SELFSTEAL SELFSTEAL_DOMAIN SELFSTEAL_PORT REALITY_SNI CERT_EMAIL SOCKS5 SOCKS_NODE_ADDR USE_WARP; do
+             HY2_PORT HY2_DOMAIN SELFSTEAL SELFSTEAL_DOMAIN SELFSTEAL_PORT REALITY_SNI CERT_EMAIL SOCKS5 SOCKS_NODE_ADDR USE_WARP NODE_TAG BRIDGE_PORT RU_API_PORT; do
         if [[ -n "${!v+x}" ]]; then printf '%s=%q\n' "$v" "${!v}"; fi
     done
     printf 'PANEL_IP=%q\n' "${PANEL_INPUT:-}"
-    if [[ $IPV6_ONLY == y ]]; then printf 'RELAY_IP6=%q\n' "$RELAY_IP6"; fi
+    if [[ $USE_BRIDGE == y || $IPV6_ONLY == y ]]; then printf 'RU_ADDR=%q\n' "$RU_ADDR"; fi
 } > "$ANSWERS_FILE"
 chmod 600 "$ANSWERS_FILE"
 
@@ -853,7 +890,7 @@ APT_FIX="Если apt занят другим окном — заверши ег
 run_logged "Обновление списка пакетов" "$APT_FIX" apt-get update -qq -o DPkg::Lock::Timeout=600
 run_logged "Обновление пакетов (может занять 5–10 минут)" "$APT_FIX" apt-get upgrade "${APT_OPTS[@]}"
 run_logged "Установка утилит" "$APT_FIX" \
-    apt-get install "${APT_OPTS[@]}" curl ca-certificates openssl jq ufw cron iproute2 procps
+    apt-get install "${APT_OPTS[@]}" curl ca-certificates openssl jq ufw cron iproute2 procps iputils-ping
 run_logged "Очистка" "$APT_FIX" apt-get autoremove "${APT_OPTS[@]}"
 apt-get clean
 systemctl enable --now cron >/dev/null 2>&1 || true
@@ -966,8 +1003,8 @@ ufw allow "${SSH_PORT}/tcp" comment 'SSH' >/dev/null
 
 # Без IPV6=yes ufw не создаёт правила для IPv6
 if [[ -n "$SERVER_IP6" && -f /etc/default/ufw ]]; then sed -i 's/^IPV6=.*/IPV6=yes/' /etc/default/ufw; fi
-if [[ -n "${PANEL_IP}${PANEL_IP6}${RELAY_IP6}" ]]; then
-    for a in $PANEL_IP $PANEL_IP6 $RELAY_IP6; do
+if [[ -n "${PANEL_IP}${PANEL_IP6}${RU_ADDR}" ]]; then
+    for a in $PANEL_IP $PANEL_IP6 $RU_ADDR; do
         ufw allow from "$a" to any port "$NODE_PORT" proto tcp comment 'Remnawave panel' >/dev/null
     done
 else
@@ -977,6 +1014,11 @@ if [[ $USE_TCP   == y ]]; then ufw allow "${TCP_PORT}/tcp"   comment 'VLESS TCP'
 if [[ $USE_XHTTP == y ]]; then ufw allow "${XHTTP_PORT}/tcp" comment 'VLESS XHTTP' >/dev/null; fi
 if [[ $USE_GRPC  == y ]]; then ufw allow "${GRPC_PORT}/tcp"  comment 'VLESS gRPC'  >/dev/null; fi
 if [[ $USE_HY2   == y ]]; then ufw allow "${HY2_PORT}/udp"   comment 'Hysteria2'   >/dev/null; fi
+if [[ $USE_BRIDGE == y ]]; then
+    # Мост нужен только RU-серверу — остальным порт закрыт
+    if [[ -n "$RU_ADDR" ]]; then ufw allow from "$RU_ADDR" to any port "$BRIDGE_PORT" proto tcp comment 'Bridge from RU' >/dev/null
+    else ufw allow "${BRIDGE_PORT}/tcp" comment 'Bridge' >/dev/null; fi
+fi
 if [[ $NEED_80   == y ]]; then ufw allow 80/tcp comment 'ACME' >/dev/null; fi
 if [[ $SOCKS5 == y ]]; then
     # SOCKS5 — только для панели (если её IP известен), иначе для всех; вход всё равно по паролю
@@ -1614,20 +1656,24 @@ fi
 
 INBOUNDS=()
 if [[ $USE_TCP == y ]]; then
-    INBOUNDS+=("$(vless_inbound proxy "$TCP_PORT" "$(reality_stream tcp '')")")
+    INBOUNDS+=("$(vless_inbound "${NODE_TAG}_TCP" "$TCP_PORT" "$(reality_stream tcp '')")")
 fi
 if [[ $USE_XHTTP == y ]]; then
-    INBOUNDS+=("$(vless_inbound bg "$XHTTP_PORT" \
+    INBOUNDS+=("$(vless_inbound "${NODE_TAG}_XHTTP" "$XHTTP_PORT" \
         "$(reality_stream xhttp "\"xhttpSettings\": { \"path\": \"${XHTTP_PATH}\", \"mode\": \"auto\" },")")")
 fi
 if [[ $USE_GRPC == y ]]; then
-    INBOUNDS+=("$(vless_inbound bg-2 "$GRPC_PORT" \
+    INBOUNDS+=("$(vless_inbound "${NODE_TAG}_GRPC" "$GRPC_PORT" \
         "$(reality_stream grpc "\"grpcSettings\": { \"serviceName\": \"${GRPC_SERVICE}\" },")")")
+fi
+if [[ $USE_BRIDGE == y ]]; then
+    INBOUNDS+=("$(vless_inbound "${NODE_TAG}_BRIDGE" "$BRIDGE_PORT" \
+        "$(reality_stream xhttp "\"xhttpSettings\": { \"path\": \"${XHTTP_PATH}\", \"mode\": \"auto\" },")")")
 fi
 if [[ $USE_HY2 == y ]]; then
     INBOUNDS+=("$(cat <<JSON
 {
-  "tag": "HYSTERIA-BBR", "port": ${HY2_PORT}, "listen": "${XRAY_LISTEN}", "protocol": "hysteria",
+  "tag": "${NODE_TAG}_HY2", "port": ${HY2_PORT}, "listen": "${XRAY_LISTEN}", "protocol": "hysteria",
   "settings": { "clients": [], "version": 2 },
   "streamSettings": {
     "network": "hysteria",
@@ -1683,6 +1729,42 @@ if ! printf '%s\n' "$PROFILE_RAW" | jq . > "$NODE_DIR/profile.json"; then
 fi
 chmod 600 "$NODE_DIR/profile.json"
 success "Профиль сохранён: $NODE_DIR/profile.json (inbound'ов: ${#INBOUNDS[@]})"
+
+# Куски для профиля RU-ноды: выход на эту ноду и проброс порта для панели
+BRIDGE_FILE="$NODE_DIR/ru-bridge.txt"
+if [[ -n "$RU_ADDR" ]]; then
+    # RU-сервер задан по IPv6 — каскад идёт по IPv6, иначе по IPv4
+    if [[ "$RU_ADDR" == *:* ]]; then CASCADE_IP="$SERVER_IP6"; else CASCADE_IP="$SERVER_IP"; fi
+    RU_API_TAG="${NODE_TAG}_API"
+    {
+    echo "Между соседними элементами списков в JSON должна стоять запятая."; echo
+    echo "1) В \"inbounds\" — порт, через который панель управляет нодой $NODE_TAG:"
+    jq -n --arg t "$RU_API_TAG" --arg a "$CASCADE_IP" --argjson l "$RU_API_PORT" --argjson p "$NODE_PORT" \
+        '{tag:$t,port:$l,listen:"0.0.0.0",protocol:"dokodemo-door",settings:{address:$a,port:$p,network:"tcp"}}'
+    if [[ $USE_BRIDGE == y ]]; then
+        echo; echo "2) В \"outbounds\" — выход на ноду $NODE_TAG (id — VLESS UUID служебного пользователя):"
+        jq -n --arg t "TO_$NODE_TAG" --arg a "$CASCADE_IP" --argjson p "$BRIDGE_PORT" --arg path "$XHTTP_PATH" \
+            --arg sni "$REALITY_SNI" --arg k "$REALITY_PUBLIC" --arg sid "$SHORT_ID" \
+            '{tag:$t,protocol:"vless",settings:{address:$a,port:$p,id:"ВСТАВЬ_VLESS_UUID",encryption:"none"},
+              streamSettings:{network:"xhttp",security:"reality",xhttpSettings:{path:$path,mode:"auto"},
+              realitySettings:{serverName:$sni,fingerprint:"chrome",password:$k,publicKey:$k,shortId:$sid}}}'
+    fi
+    echo; echo "3) В \"rules\" — в самое НАЧАЛО списка:"
+    if [[ -n "$PANEL_IP" ]]; then
+        jq -nc --arg t "$RU_API_TAG" --arg p "$PANEL_IP" '{inboundTag:[$t],source:[$p],outboundTag:"DIRECT"}, {inboundTag:[$t],outboundTag:"BLOCK"}'
+    else
+        jq -nc --arg t "$RU_API_TAG" '{inboundTag:[$t],outboundTag:"DIRECT"}'
+    fi
+    if [[ $USE_BRIDGE == y ]]; then
+        echo; echo "4) В \"rules\" — в самый КОНЕЦ (вместо метки поставь tag своего inbound'а RU-ноды):"
+        jq -nc --arg o "TO_$NODE_TAG" '{inboundTag:["TAG_INBOUND_RU_НОДЫ"],outboundTag:$o}'
+    fi
+    echo; echo "5) На RU-сервере открыть порт:"
+    echo "sudo ufw allow ${PANEL_IP:+from $PANEL_IP to any port }${RU_API_PORT}$( [[ -n "$PANEL_IP" ]] && echo ' proto tcp' || echo '/tcp' )"
+    } > "$BRIDGE_FILE"
+    chmod 600 "$BRIDGE_FILE"
+    success "Куски для профиля RU-ноды: $BRIDGE_FILE"
+fi
 
 # ============================================================
 #  11. SSH: НОВЫЙ ПОРТ, ТОЛЬКО КЛЮЧИ
@@ -1817,6 +1899,9 @@ if [[ $USE_HY2 == y ]]; then
         docker exec remnanode test -f "/etc/letsencrypt/live/$HY2_DOMAIN/fullchain.pem"
     check "Cron автопродления установлен" "запусти скрипт ещё раз" cron_has "$CERTBOT_DIR/renew.sh"
 fi
+if [[ $USE_BRIDGE == y && -n "$RU_ADDR" ]]; then
+    check "RU-сервер $RU_ADDR отвечает на ping (✘ не страшно, если ping там закрыт)" "проверь адрес: на RU-сервере ip -6 addr" ping -c 2 -W 3 "$RU_ADDR"
+fi
 if [[ $SELFSTEAL == y ]]; then
     check "Caddy (Selfsteal) запущен" "docker logs --tail 30 selfsteal-caddy" \
         bash -c "[[ \$(docker inspect -f '{{.State.Running}}' selfsteal-caddy) == true ]]"
@@ -1845,9 +1930,9 @@ echo "Node Port       : ${NODE_PORT}${PANEL_IP:+ (открыт только дл
 if [[ -n "$PANEL_HOST" ]]; then
     echo "                  если IP панели сменится: sudo ufw allow from <новый IP> to any port ${NODE_PORT} proto tcp"
 fi
-if [[ $USE_TCP   == y ]]; then echo "proxy (TCP)     : ${TCP_PORT}/tcp"; fi
-if [[ $USE_XHTTP == y ]]; then echo "bg (XHTTP)      : ${XHTTP_PORT}/tcp, path ${XHTTP_PATH}"; fi
-if [[ $USE_GRPC  == y ]]; then echo "bg-2 (gRPC)     : ${GRPC_PORT}/tcp, serviceName ${GRPC_SERVICE}"; fi
+if [[ $USE_TCP   == y ]]; then echo "VLESS TCP       : ${TCP_PORT}/tcp"; fi
+if [[ $USE_XHTTP == y ]]; then echo "VLESS XHTTP     : ${XHTTP_PORT}/tcp, path ${XHTTP_PATH}"; fi
+if [[ $USE_GRPC  == y ]]; then echo "VLESS gRPC      : ${GRPC_PORT}/tcp, serviceName ${GRPC_SERVICE}"; fi
 if [[ $USE_HY2   == y ]]; then echo "Hysteria2       : ${HY2_PORT}/udp, домен ${HY2_DOMAIN}"; fi
 if [[ $USE_REALITY == y ]]; then
     echo "Reality SNI     : ${REALITY_SNI}"
@@ -1857,7 +1942,8 @@ if [[ $USE_REALITY == y ]]; then
     echo "Reality shortId : ${SHORT_ID}"
 fi
 if [[ $SELFSTEAL == y ]]; then echo "Selfsteal       : ${SELFSTEAL_DOMAIN} → 127.0.0.1:${SELFSTEAL_PORT} (${CADDY_DIR})"; fi
-if [[ -n "$RELAY_IP6" ]]; then echo "Посредник       : $RELAY_IP6 (в панели адрес ноды и хостов — отдельный домен с A-записью на посредника)"; fi
+if [[ $USE_BRIDGE == y ]]; then echo "Мост            : ${BRIDGE_PORT}/tcp${RU_ADDR:+ (открыт только для $RU_ADDR)}"; fi
+if [[ -n "$RU_ADDR" ]]; then echo "Для RU-ноды     : sudo cat ${BRIDGE_FILE}"; fi
 if [[ $IPV6_ONLY == y ]]; then echo "WARP (IPv4)     : $(yn $WARP_OK)"; fi
 echo "Нода            : ${NODE_DIR}/docker-compose.yml"
 echo "Профиль панели  : ${NODE_DIR}/profile.json"
@@ -1880,10 +1966,21 @@ echo -e "${BOLD}В панели осталось:${RESET}"
 echo "  1. Config Profiles → создать профиль и вставить JSON выше (или: sudo cat ${NODE_DIR}/profile.json)."
 echo "     Файл читается только через sudo — в нём приватный ключ Reality."
 echo "  2. Nodes → у этой ноды выбрать профиль и отметить inbound'ы."
-echo "  3. Hosts → создать хост для каждого inbound'а."
-if [[ -n "$RELAY_IP6" ]]; then
-    echo -e "  ${BOLD}Важно:${RESET} и у ноды (Address), и у хостов указывай домен с A-записью на посредника (свой для каждой ноды), а не адрес этого сервера."
-    echo "  SNI в хостах при этом остаётся доменом этого сервера."
+if [[ $BRIDGE_ONLY == n ]]; then echo "  3. Hosts → создать хост для каждого inbound'а."
+else echo "  3. Hosts для этой ноды не нужны: клиенты подключаются к RU-ноде."; fi
+if [[ -n "$RU_ADDR" ]]; then
+    echo -e "  ${BOLD}Адрес ноды в панели:${RESET} Address = IPv4 или домен RU-сервера, Node Port = $RU_API_PORT"
+    echo "     (две ноды не могут иметь одинаковый Address: если он занят, создай ещё один домен с A-записью на RU-сервер)"
+fi
+if [[ $USE_BRIDGE == y ]]; then
+    echo "  4. Internal Squads → новый сквад только с inbound'ом ${NODE_TAG}_BRIDGE."
+    echo "  5. Users → служебный пользователь: без лимита, срок до 2099, только этот сквад. Скопируй его VLESS UUID."
+fi
+if [[ -n "$RU_ADDR" ]]; then
+    echo; echo -e "${BOLD}Добавь в профиль RU-ноды:${RESET}"
+    echo "────────────────────────────────────────────────────────────"
+    cat "$BRIDGE_FILE"
+    echo "────────────────────────────────────────────────────────────"
 fi
 if [[ $SELFSTEAL == y ]]; then
     echo "  После шага 2 нода запустит Xray на порту 443, и тогда https://${SELFSTEAL_DOMAIN} откроется в браузере."
