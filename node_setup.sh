@@ -357,6 +357,26 @@ retry() {
     return 1
 }
 
+# ── Защита: не запускать на сервере панели и не останавливать чужое без спроса ──
+# Ниже скрипт останавливает все Docker-контейнеры, поэтому проверяем до любых изменений.
+guard_containers() {
+    local list names go=""
+    command -v docker >/dev/null || return 0
+    list="$(docker ps -a --format '{{.Names}} {{.Image}}' 2>/dev/null || true)"
+    if grep -qE '^remnawave(-db|-redis|-subscription-page)? |(^| |/)remnawave/backend([:@]|$)' <<<"$list"; then
+        die "Это сервер ПАНЕЛИ Remnawave — node_setup.sh здесь запускать нельзя, он остановил бы панель." \
+            "Ничего не изменено. Запусти скрипт на сервере ноды."
+    fi
+    names="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -vxE 'remnanode|selfsteal-caddy|certbot|socks5-proxy' | tr '\n' ' ' || true)"
+    if [[ -n "${names// /}" && "${ASSUME_YES:-}" != 1 ]]; then
+        warn "На сервере работают другие контейнеры: $names"
+        warn "Скрипт их остановит и отключит автозапуск (данные не удаляются)."
+        ask_yn go "Продолжить?" n
+        [[ $go == y ]] || die "Остановлено, ничего не изменено." "Запусти скрипт на сервере без других контейнеров."
+    fi
+}
+guard_containers
+
 SERVER_IP="$(get_server_ip)"
 # Адрес из внутренней сети хостера снаружи недоступен — это не IPv4 сервера
 if [[ -n "$SERVER_IP" ]] && is_private_ip4 "$SERVER_IP"; then SERVER_IP=""; fi
@@ -1837,7 +1857,7 @@ if [[ $USE_REALITY == y ]]; then
     echo "Reality shortId : ${SHORT_ID}"
 fi
 if [[ $SELFSTEAL == y ]]; then echo "Selfsteal       : ${SELFSTEAL_DOMAIN} → 127.0.0.1:${SELFSTEAL_PORT} (${CADDY_DIR})"; fi
-if [[ -n "$RELAY_IP6" ]]; then echo "Посредник       : $RELAY_IP6 (в панели адрес ноды и хостов — IPv4 посредника)"; fi
+if [[ -n "$RELAY_IP6" ]]; then echo "Посредник       : $RELAY_IP6 (в панели адрес ноды и хостов — отдельный домен с A-записью на посредника)"; fi
 if [[ $IPV6_ONLY == y ]]; then echo "WARP (IPv4)     : $(yn $WARP_OK)"; fi
 echo "Нода            : ${NODE_DIR}/docker-compose.yml"
 echo "Профиль панели  : ${NODE_DIR}/profile.json"
@@ -1862,7 +1882,7 @@ echo "     Файл читается только через sudo — в нём 
 echo "  2. Nodes → у этой ноды выбрать профиль и отметить inbound'ы."
 echo "  3. Hosts → создать хост для каждого inbound'а."
 if [[ -n "$RELAY_IP6" ]]; then
-    echo -e "  ${BOLD}Важно:${RESET} и у ноды (Address), и у хостов указывай IPv4 посредника, а не адрес этого сервера."
+    echo -e "  ${BOLD}Важно:${RESET} и у ноды (Address), и у хостов указывай домен с A-записью на посредника (свой для каждой ноды), а не адрес этого сервера."
     echo "  SNI в хостах при этом остаётся доменом этого сервера."
 fi
 if [[ $SELFSTEAL == y ]]; then
