@@ -1442,7 +1442,7 @@ YAML
 
     ensure_image "caddy:${CADDY_VERSION}"
     CADDY_OUT="$(mktemp)"
-    if ! docker run --rm -v "$CADDY_DIR/Caddyfile:/etc/caddy/Caddyfile:ro" "caddy:${CADDY_VERSION}" \
+    if ! docker run --rm --network host -v "$CADDY_DIR/Caddyfile:/etc/caddy/Caddyfile:ro" "caddy:${CADDY_VERSION}" \
             caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >"$CADDY_OUT" 2>&1; then
         cat "$CADDY_OUT" >> "$INSTALL_LOG"
         show_output "$CADDY_OUT" 10
