@@ -13,6 +13,7 @@
 #      (выбрать вручную: SELFSTEAL_TEMPLATE=filecloud|speedtest|YouTube|10gag|...)
 #   7. Config Profile для панели: /opt/remnanode/profile.json
 #   8. SSH на новый порт (старый закрывается только после проверки входа)
+#      + fail2ban: блокирует тех, кто подбирает вход по SSH
 #   9. по желанию: SOCKS5-прокси для панели (этот сервер — посредник для другой ноды)
 #  10. итоговая проверка всего, при ошибке — подсказка, как исправить
 #
@@ -1893,6 +1894,45 @@ else
 fi
 
 # ============================================================
+#  11b. FAIL2BAN — блокировка тех, кто подбирает вход по SSH
+# ============================================================
+head_ "Защита от перебора (fail2ban)"
+F2B_OK=n
+if ( export DEBIAN_FRONTEND=noninteractive; apt-get install "${APT_OPTS[@]}" fail2ban python3-systemd ) >>"$INSTALL_LOG" 2>&1; then
+    mkdir -p /etc/fail2ban/jail.d /etc/fail2ban/fail2ban.d
+    # Блокируем через UFW (сразу на всех портах); если UFW не работает — способом по умолчанию
+    F2B_ACTION=""
+    if [[ $UFW_OK == y ]]; then F2B_ACTION="banaction = ufw"; fi
+    # Панель, RU-сервер и сам сервер не блокируются никогда.
+    # mode = aggressive: обычный режим не видит попыток на сервере, где вход только по ключу.
+    cat > /etc/fail2ban/jail.d/zz-node-setup.local <<EOF
+[sshd]
+enabled = true
+mode = aggressive
+backend = systemd
+port = ${SSH_PORT}
+${F2B_ACTION}
+ignoreip = 127.0.0.1/8 ::1 ${PANEL_IP} ${PANEL_IP6} ${RU_ADDR}
+findtime = 10m
+maxretry = 5
+bantime = 1h
+bantime.increment = true
+bantime.maxtime = 1w
+EOF
+    printf '[DEFAULT]\ndbpurgeage = 8d\n' > /etc/fail2ban/fail2ban.d/zz-node-setup.local
+    systemctl enable fail2ban >/dev/null 2>&1 || true
+    systemctl restart fail2ban >>"$INSTALL_LOG" 2>&1 || true
+    if wait_until 15 fail2ban-client status sshd; then
+        F2B_OK=y
+        success "fail2ban работает: 5 неудачных попыток за 10 минут — блокировка на час, повторно — дольше (до недели)."
+    else
+        warn "fail2ban не запустился — нода от этого не зависит. Причина: journalctl -u fail2ban --no-pager | tail -20"
+    fi
+else
+    warn "Не удалось установить fail2ban — нода от этого не зависит. Повтори запуск скрипта позже."
+fi
+
+# ============================================================
 #  12. ИТОГОВАЯ ПРОВЕРКА
 # ============================================================
 head_ "Итоговая проверка"
@@ -1935,6 +1975,7 @@ fi
 if [[ $UFW_OK == y ]]; then
     check "UFW включён" "ufw --force enable" ufw_active
 fi
+if [[ $F2B_OK == y ]]; then check "fail2ban защищает SSH" "journalctl -u fail2ban | tail" fail2ban-client status sshd; fi
 check "SSH слушает порт $SSH_PORT" "ss -tlnp | grep ssh ; journalctl -u ${SSH_UNIT:-ssh} | tail" tcp_listen "$SSH_PORT"
 
 # ============================================================
