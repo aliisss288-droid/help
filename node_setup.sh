@@ -891,7 +891,7 @@ APT_FIX="Если apt занят другим окном — заверши ег
 run_logged "Обновление списка пакетов" "$APT_FIX" apt-get update -qq -o DPkg::Lock::Timeout=600
 run_logged "Обновление пакетов (может занять 5–10 минут)" "$APT_FIX" apt-get upgrade "${APT_OPTS[@]}"
 run_logged "Установка утилит" "$APT_FIX" \
-    apt-get install "${APT_OPTS[@]}" curl ca-certificates openssl jq ufw cron iproute2 procps iputils-ping
+    apt-get install "${APT_OPTS[@]}" curl ca-certificates openssl jq ufw cron iproute2 procps iputils-ping logrotate
 run_logged "Очистка" "$APT_FIX" apt-get autoremove "${APT_OPTS[@]}"
 apt-get clean
 systemctl enable --now cron >/dev/null 2>&1 || true
@@ -989,8 +989,62 @@ net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
+# Много одновременных подключений
+net.core.somaxconn = 16384
+net.ipv4.tcp_max_syn_backlog = 16384
+net.ipv4.tcp_syncookies = 1
+# Скорость не падает после паузы; обход «чёрных дыр» MTU у мобильных операторов; меньше задержка
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_notsent_lowat = 131072
+# Быстрее убирать мёртвые соединения
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_keepalive_time = 600
+net.ipv4.tcp_keepalive_intvl = 30
+net.ipv4.tcp_keepalive_probes = 5
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv6.conf.all.accept_redirects = 0
+vm.swappiness = 10
 EOF
 sysctl --system >/dev/null 2>&1 || true
+
+# Таблица соединений: на маленьких VPS её размер по умолчанию мал для VPN. Только увеличиваем.
+RAM_MB="$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)"
+CT_NOW="$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null || true)"
+CT_WANT=$(( RAM_MB < 1500 ? 131072 : 262144 ))
+if [[ "$CT_NOW" =~ ^[0-9]+$ ]] && (( CT_NOW < CT_WANT )); then
+    echo "net.netfilter.nf_conntrack_max = $CT_WANT" > /etc/sysctl.d/99-remnanode-conntrack.conf
+    echo nf_conntrack > /etc/modules-load.d/remnanode-conntrack.conf
+    sysctl -p /etc/sysctl.d/99-remnanode-conntrack.conf >/dev/null 2>&1 || true
+fi
+
+# Подкачка: без неё при нехватке памяти система убивает ноду. В контейнерах (LXC) её задаёт хостер.
+if ! systemd-detect-virt --container --quiet 2>/dev/null && (( RAM_MB < 2100 )) \
+   && [[ -z "$(swapon --noheadings --show 2>/dev/null)" && ! -e /swapfile ]] \
+   && (( $(df -Pm / | awk 'NR==2{print $4}') > 4000 )); then
+    if { fallocate -l 1G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile; } >>"$INSTALL_LOG" 2>&1; then
+        echo '/swapfile none swap sw 0 0' >> /etc/fstab
+        success "Добавлена подкачка 1 ГБ (мало памяти: ${RAM_MB} МБ)."
+    else
+        warn "Подкачку создать не удалось — не критично. Мог остаться файл /swapfile, его можно удалить."
+    fi
+fi
+
+# Журналы не должны забить диск
+mkdir -p /etc/systemd/journald.conf.d
+printf '[Journal]\nSystemMaxUse=200M\n' > /etc/systemd/journald.conf.d/10-node-setup.conf
+systemctl restart systemd-journald >/dev/null 2>&1 || true
+cat > /etc/logrotate.d/node-setup <<'EOF'
+/var/log/remnanode/*.log /var/log/node-setup.log /var/log/certbot-renew.log {
+    daily
+    maxsize 50M
+    rotate 3
+    compress
+    missingok
+    notifempty
+    copytruncate
+}
+EOF
 success "Congestion control: $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo '?')"
 
 # ============================================================
@@ -1172,6 +1226,9 @@ services:
     restart: always
     cap_add:
       - NET_ADMIN
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
     ulimits:
       nofile:
         soft: ${NOFILE}
@@ -1434,6 +1491,9 @@ services:
     container_name: selfsteal-caddy
     network_mode: host
     restart: always
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ./html:/var/www/html:ro
